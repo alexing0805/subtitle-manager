@@ -260,12 +260,22 @@ class SubHDSource(BaseSubtitleSource):
         return self.score_candidate(title, video_info, base_score=0.35)
 
     async def download(self, subtitle_result: SubtitleResult, save_path: str) -> bool | str:
-        """Download subtitles using the SubHD download API."""
+        """Download subtitles through the SubHD JS download flow.
+
+        SubHD replaced the static ``<a class="down" href="/down/<sid>">`` anchor with a
+        three-step JS flow:
+
+        1. ``GET  /a/<sid>``                  detail page
+        2. ``POST /api/sub/prepare-download`` ``{"sid": sid}`` -> ``{"url": "/down/<sid>"}``
+        3. ``GET  /down/<sid>``               arms a cookie scoped to ``/api/sub/down``
+        4. ``POST /api/sub/down``             ``{"sid": sid}`` -> ``{"success", "pass", "url"}``
+
+        Steps 2 and 3 hand out short-lived cookies (5 minutes, one of them scoped to the
+        API path), so every request has to share a single client session.
+        """
         try:
             detail_url = subtitle_result.download_url
             domain = detail_url.split("/a/")[0]
-            detail_id = detail_url.split("/a/")[-1]
-            down_url = f"{domain}/down/{detail_id}"
             logger.info(f"Starting SubHD download: {detail_url}")
 
             headers = dict(self.headers)
@@ -278,75 +288,17 @@ class SubHDSource(BaseSubtitleSource):
                         return False
                     detail_html = await response.text()
 
-                soup = BeautifulSoup(detail_html, "html.parser")
-                down_btn = soup.find("a", class_="down")
-                if not down_btn:
-                    for anchor in soup.find_all("a", href=True):
-                        if "/down/" in anchor["href"]:
-                            down_btn = anchor
-                            break
-                if not down_btn:
-                    logger.warning("SubHD download button not found")
+                sid = self._extract_subtitle_id(detail_url, detail_html)
+                if not sid:
+                    logger.warning("SubHD subtitle id not found on detail page")
                     return False
 
-                down_url = down_btn["href"]
-                if not down_url.startswith("http"):
-                    down_url = domain + down_url
-
-                logger.info(f"Opening SubHD download page: {down_url}")
-                headers["Referer"] = detail_url
-                async with session.get(down_url, headers=headers, timeout=15) as response:
-                    if response.status != 200:
-                        logger.warning(f"SubHD download page failed: {response.status}")
-                        return False
-                    await response.text()
-
-                api_url = f"{domain}/api/sub/down"
-                sid = down_url.split("/")[-1]
-                payload = {"sid": sid, "cap": ""}
-                headers["Content-Type"] = "application/json"
-                headers["Referer"] = down_url
-                headers["Accept"] = "application/json"
-
-                logger.info(f"Calling SubHD API: {api_url}, sid={sid}")
-                async with session.post(api_url, json=payload, headers=headers, timeout=15) as response:
-                    if response.status != 200:
-                        logger.warning(f"SubHD API failed: {response.status}")
-                        return False
-                    data = await response.json()
-
-                logger.info(f"SubHD API response: {data}")
-
-                if data.get("pass") is False:
-                    svg = data.get("msg")
-                    if not svg:
-                        logger.warning("SubHD captcha challenge missing")
-                        return False
-
-                    logger.info("Solving SubHD captcha...")
-                    code = await self._solve_captcha(svg)
-                    if not code:
-                        logger.warning("SubHD captcha solve failed")
-                        return False
-
-                    payload["cap"] = code
-                    async with session.post(api_url, json=payload, headers=headers, timeout=15) as response:
-                        data = await response.json()
-                    logger.info(f"SubHD captcha retry response: {data}")
-
-                if not data.get("success"):
-                    logger.warning(f"SubHD download failed: {data}")
-                    return False
-
-                file_url = data.get("url")
+                file_url = await self._resolve_file_url(session, domain, detail_url, sid, headers)
                 if not file_url:
-                    logger.warning("SubHD file URL missing")
                     return False
-
-                if not file_url.startswith("http"):
-                    file_url = domain + file_url
 
                 logger.info(f"Downloading subtitle file: {file_url}")
+                headers["Referer"] = domain + "/"
                 headers["Accept"] = "*/*"
                 async with session.get(file_url, headers=headers, timeout=60) as response:
                     if response.status != 200:
@@ -354,17 +306,127 @@ class SubHDSource(BaseSubtitleSource):
                         return False
                     content = await response.read()
 
-                if len(content) < 100:
-                    logger.warning(f"SubHD content too small: {len(content)} bytes")
-                    return False
+            if len(content) < 100:
+                logger.warning(f"SubHD content too small: {len(content)} bytes")
+                return False
 
-                return await self._save_subtitle(content, save_path, file_url=file_url)
+            return await self._save_subtitle(content, save_path, file_url=file_url)
         except Exception as exc:
             logger.error(f"SubHD download error: {exc}")
             import traceback
 
             logger.error(traceback.format_exc())
             return False
+
+    def _extract_subtitle_id(self, detail_url: str, detail_html: str) -> str | None:
+        """Read the subtitle id from the download button, falling back to the URL tail."""
+        soup = BeautifulSoup(detail_html, "html.parser")
+        for selector, attribute in (
+            ("button.subtitle-prepare-download[data-sid]", "data-sid"),
+            ("button.download-submit[sid]", "sid"),
+        ):
+            node = soup.select_one(selector)
+            if node:
+                value = (node.get(attribute) or "").strip()
+                if value:
+                    return value
+
+        tail = detail_url.rstrip("/").rsplit("/", 1)[-1].strip()
+        return tail or None
+
+    async def _resolve_file_url(
+        self,
+        session: aiohttp.ClientSession,
+        domain: str,
+        detail_url: str,
+        sid: str,
+        headers: dict,
+    ) -> str | None:
+        """Run the prepare-download handshake and return the real subtitle file URL."""
+        ajax_headers = dict(headers)
+        ajax_headers.update(
+            {
+                "Accept": "application/json, text/javascript, */*; q=0.01",
+                "Content-Type": "application/json; charset=utf-8",
+                "X-Requested-With": "XMLHttpRequest",
+                "Referer": detail_url,
+            }
+        )
+
+        temp_url = None
+        async with session.post(
+            f"{domain}/api/sub/prepare-download",
+            json={"sid": sid},
+            headers=ajax_headers,
+            timeout=15,
+        ) as response:
+            if response.status == 200:
+                try:
+                    prepared = await response.json(content_type=None)
+                except Exception:
+                    prepared = {}
+                prepared = prepared if isinstance(prepared, dict) else {}
+                prepared_url = str(prepared.get("url") or "")
+                if prepared.get("success") and prepared_url.startswith("/down/"):
+                    temp_url = domain + prepared_url
+                else:
+                    logger.warning(f"SubHD prepare-download rejected: {prepared}")
+            else:
+                logger.warning(f"SubHD prepare-download failed: {response.status}")
+
+        if not temp_url:
+            # 老版站点没有预热接口，直接给 /down/<sid>
+            temp_url = f"{domain}/down/{sid}"
+        logger.info(f"Opening SubHD download page: {temp_url}")
+
+        # 这一页会下发 Path=/api/sub/down 的短期 cookie，缺了它接口会报“临时页面已经失效”
+        async with session.get(
+            temp_url, headers={**headers, "Referer": detail_url}, timeout=15
+        ) as response:
+            if response.status != 200:
+                logger.warning(f"SubHD download page failed: {response.status}")
+                return None
+            await response.text()
+
+        api_url = f"{domain}/api/sub/down"
+        api_headers = {**ajax_headers, "Referer": temp_url}
+        payload = {"sid": sid}
+        data: dict = {}
+
+        for attempt in range(2):
+            async with session.post(
+                api_url, json=payload, headers=api_headers, timeout=15
+            ) as response:
+                if response.status != 200:
+                    logger.warning(f"SubHD API failed: {response.status}")
+                    return None
+                try:
+                    data = await response.json(content_type=None)
+                except Exception:
+                    data = {}
+                data = data if isinstance(data, dict) else {}
+
+            logger.info(f"SubHD API response: {data}")
+
+            if data.get("success") and data.get("url"):
+                file_url = str(data["url"])
+                if not file_url.startswith("http"):
+                    file_url = domain + file_url
+                return file_url
+
+            if attempt == 0 and data.get("pass") is False and data.get("msg"):
+                logger.info("Solving SubHD captcha...")
+                code = await self._solve_captcha(str(data["msg"]))
+                if not code:
+                    logger.warning("SubHD captcha solve failed")
+                    return None
+                payload["cap"] = code
+                continue
+
+            logger.warning(f"SubHD download failed: {data}")
+            return None
+
+        return None
 
     async def _solve_captcha(self, svg_content: str) -> str | None:
         """Solve the SubHD captcha challenge."""
