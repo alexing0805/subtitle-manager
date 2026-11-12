@@ -626,6 +626,19 @@ class BaseSubtitleSource(ABC):
             await file_obj.write(archive.read(member_name))
         return target_path
 
+    @staticmethod
+    def _looks_like_html(content: bytes) -> bool:
+        """Detect an error/login page masquerading as a subtitle payload."""
+        head = (content or b"")[:1024].lstrip().lower()
+        if not head:
+            return False
+        return (
+            head.startswith(b"<!doctype")
+            or head.startswith(b"<html")
+            or b"<head>" in head[:512]
+            or b"<body" in head[:512]
+        )
+
     async def _save_download_content(
         self,
         content: bytes,
@@ -635,6 +648,12 @@ class BaseSubtitleSource(ABC):
     ) -> str | None:
         """Save downloaded bytes using the most accurate subtitle extension."""
         try:
+            if self._looks_like_html(content):
+                logger.warning(
+                    f"{self.name}: 下载返回的是 HTML 页面而不是字幕文件，拒绝保存"
+                )
+                return None
+
             detected_extension = self._detect_download_extension(
                 content,
                 file_url=file_url,

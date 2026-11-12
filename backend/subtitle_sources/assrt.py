@@ -133,10 +133,11 @@ class AssrtSource(BaseSubtitleSource):
         if not url:
             return False
         lower_url = url.lower()
+        # Assrt 的 /xml/sub/<id>/<id>.xml 返回的是详情页 HTML（或字幕元数据），
+        # 不是字幕文件本身，必须当作详情页去解析出 /download/ 链接。
         return (
-            "/xml/sub/" in lower_url
-            or "/download/" in lower_url
-            or lower_url.endswith((".xml", ".zip", ".gz", ".rar", ".7z", ".srt", ".ass", ".ssa", ".vtt"))
+            "/download/" in lower_url
+            or lower_url.endswith((".zip", ".gz", ".rar", ".7z", ".srt", ".ass", ".ssa", ".vtt"))
         )
 
     async def download(self, subtitle_result: SubtitleResult, save_path: str) -> bool | str:
