@@ -15,6 +15,8 @@ class OpenSubtitlesSource(BaseSubtitleSource):
         self.api_url = "https://api.opensubtitles.com/api/v1"
         self.api_key = None
         self.token = None
+        # 最近一次下载失败的原因，供上层拼进用户可见的错误提示
+        self.last_error = None
 
     def _load_config(self):
         self.api_key = settings.OPENSUBTITLES_API_KEY
@@ -114,10 +116,30 @@ class OpenSubtitlesSource(BaseSubtitleSource):
 
         return self.score_candidate(release, video_info, base_score=base_score)
 
+    @staticmethod
+    def _explain_download_failure(status: int, body: str) -> str:
+        """Turn an OpenSubtitles failure response into a human readable reason."""
+        lowered = (body or "").lower()
+
+        if status == 406 or "quota" in lowered or "per 24 hours" in lowered:
+            return (
+                "OpenSubtitles 今日下载配额已用完（免费额度每天 100 次，"
+                "UTC 00:00 即北京时间 08:00 重置）"
+            )
+        if status == 429:
+            return "OpenSubtitles 限流，请稍后重试"
+        if status in (401, 403) or "api key" in lowered:
+            return "OpenSubtitles API Key 无效或无权限，请检查设置"
+        if status == 404:
+            return "OpenSubtitles 上该字幕文件已失效"
+        return f"OpenSubtitles 返回 HTTP {status}"
+
     async def download(self, subtitle_result: SubtitleResult, save_path: str) -> bool | str:
         """Download a subtitle file from OpenSubtitles."""
         self._load_config()
+        self.last_error = None
         if not self.api_key:
+            self.last_error = "未配置 OpenSubtitles API Key，请在设置页填写"
             return False
 
         try:
@@ -136,17 +158,23 @@ class OpenSubtitlesSource(BaseSubtitleSource):
                 ) as response:
                     if response.status != 200:
                         text = await response.text()
-                        logger.error(f"OpenSubtitles download link failed: {response.status}, {text[:200]}")
+                        self.last_error = self._explain_download_failure(response.status, text)
+                        logger.error(
+                            f"OpenSubtitles download link failed: {response.status} | "
+                            f"{self.last_error} | {text[:200]}"
+                        )
                         return False
 
                     data = await response.json()
                     download_link = data.get("link")
                     if not download_link:
+                        self.last_error = "OpenSubtitles 未返回下载地址"
                         logger.error("OpenSubtitles download link missing")
                         return False
 
                 async with session.get(download_link, timeout=30) as file_response:
                     if file_response.status != 200:
+                        self.last_error = f"OpenSubtitles 文件下载失败（HTTP {file_response.status}）"
                         logger.error(f"OpenSubtitles file download failed: {file_response.status}")
                         return False
 
@@ -160,9 +188,11 @@ class OpenSubtitlesSource(BaseSubtitleSource):
                     if saved_path:
                         logger.info(f"Subtitle downloaded: {saved_path}")
                         return saved_path
+                    self.last_error = "OpenSubtitles 字幕内容无法保存（可能是无效文件）"
                     logger.error("OpenSubtitles subtitle save failed")
                     return False
         except Exception as exc:
+            self.last_error = f"OpenSubtitles 下载异常: {exc}"
             logger.error(f"OpenSubtitles download error: {exc}")
 
         return False

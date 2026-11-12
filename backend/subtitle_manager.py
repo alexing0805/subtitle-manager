@@ -1685,6 +1685,11 @@ class SubtitleManager:
                 result["warning"] = normalized["warning"]
             return result
 
+        def failure_message(default: str = "下载失败") -> str:
+            """Prefer a source specific reason over the generic failure text."""
+            reason = getattr(source, "last_error", None)
+            return f"{default}：{reason}" if reason else default
+
         logger.info(f"[_download] subtitle_result={subtitle_result}, source_name={source_name}")
         if subtitle_result:
             from backend.subtitle_sources import SubtitleResult as SourceSubtitleResult
@@ -1704,7 +1709,7 @@ class SubtitleManager:
                 return await finalize_download()
             logger.warning(f"[download] Direct download failed (source returned False)")
             self._record_activity('download', f'手动下载字幕失败: {video_name}', 'failed', source_name)
-            return {"success": False, "message": "下载失败"}
+            return {"success": False, "message": failure_message()}
 
         video_info = NFOParser.get_video_info_with_nfo(video_path)
         results = await source.search(video_info)
@@ -1718,7 +1723,7 @@ class SubtitleManager:
             break
 
         self._record_activity('download', f'手动下载字幕失败: {video_name}', 'failed', source_name)
-        return {"success": False, "message": "下载失败"}
+        return {"success": False, "message": failure_message()}
 
     def _scan_series_library(self, base_dir: str, media_type: str) -> list:
         """Scan a TV or anime library and normalize the response shape."""
