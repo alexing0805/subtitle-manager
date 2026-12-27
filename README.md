@@ -128,13 +128,15 @@ docker run -d \
 
 ### NASTool Webhook
 
-在「设置 → 媒体库」填写容器内的媒体目录，开启「自动下载」和「NASTool 联动」，保存后用真实入库路径检查映射。例如发送端的 /media/tv 对应字幕容器的 /tvshows，填入 `/media/tv=/tvshows`。
+在「设置 → 媒体库」填写容器内的媒体目录，开启「自动下载」和「NASTool 联动」，保存后用真实入库路径检查映射。左侧填写 NASTool 转移完成后的目录，右侧选择对应的字幕容器目录。两端路径相同时无需添加。使用 Link 预设时请先核对目录拼写和大小写。
 
 发送端或通知脚本需要能向下面的地址 POST JSON。推荐转移完成后按文件发送，请求头使用 `Content-Type: application/json` 和 `X-Webhook-Token`（配置令牌时）。路径检查不会向发送端发起请求。
 
 ```json
-{"event":"transfer.completed","target_path":"/media/tv/示例/Season 01/示例.S01E01.mkv"}
+{"type":"transfer.finished","data":{"target_path":"/media/tv/示例/Season 01/示例.S01E01.mkv"}}
 ```
+
+兼容 NASTool Webhook 插件的 `type` 和 `data` 格式及原有的 `event` 格式。在「检查路径与模拟入库」选择已有视频可只读检查路径。确认模拟入库会真正搜索并写入字幕，已配置令牌时需重新输入。模拟成功只说明字幕端可以处理，仍需让 NASTool 实际转移一个视频，检查是否出现来自 NASTool 的通知。最近 20 条通知与任务只保存在内存，重启后清空。
 
 优先使用目标路径，拒绝媒体库外路径和库根目录。子目录事件只处理直接包含的视频。每隔 3 秒检查文件大小和修改时间，最多等待约 60 秒。运行中的相同路径合并，已有中文字幕则跳过。超时或未匹配可重新发送，结果见最近活动。
 

@@ -33,28 +33,22 @@
         <template v-else-if="tab===1">
           <label class="switch"><input type="checkbox" v-model="form.nastoolEnabled">接收 NASTool 通知</label>
           <div class="line warn" v-if="!form.autoDownload">自动下载未开启<button @click="form.autoDownload=true">开启自动下载</button></div>
-          <p>在发送端配置 JSON POST，建议在转移完成后发送入库文件的完整路径。</p>
+          <NastoolStatus :form="form" :dirty="dirty" />
+          <h3>发送端设置</h3>
+          <p>在 NASTool 的 Webhook 插件中选择 POST，粘贴下方地址。</p>
           <div class="line"><code>{{ endpoint }}</code><button @click="copy">复制地址</button></div>
           <SecretField v-model="form.nastoolWebhookToken" label="安全令牌（建议设置）" :configured="form.configuredSecrets?.includes('nastoolWebhookToken')" />
           <p>复制的地址不含令牌。请用 X-Webhook-Token 请求头传递，或在地址后附加 ?token=编码后的令牌。</p>
           <details><summary>查看请求示例</summary><pre>{{ example }}</pre>目录通知仅处理该层视频，整季建议逐集发送。</details>
-          <h3>路径映射</h3>
-          <label>NASTool 路径 = 本容器路径（每行一条，路径一致可留空）
-            <textarea v-model="form.nastoolPathMappings" placeholder="/media/movies=/movies&#10;/media/tv=/tvshows"></textarea>
-          </label>
-          <div class="line"><h3>运行状态</h3><button @click="check('')">刷新</button></div>
-          <p>使用已保存的配置，只检查本机路径，不下载字幕。</p>
-          <div class="line"><input aria-label="待检查的入库路径" v-model.trim="path" placeholder="/media/movies/示例/示例.mkv"><button :disabled="!path || dirty" @click="check(path)">检查路径</button></div>
-          <div v-if="status" class="notice" :class="{warn:status.status!=='ok'}">
-            {{ status.message }} · 待处理 {{ status.pending }} 个
-            <div v-if="status.mapped">{{ status.mapped }}</div>
-            <div>{{ status.last || '本次启动后暂无处理记录' }}</div>
-          </div>
+          <DirectoryPairs v-model="form.nastoolPathMappings" :form="form" :dirs="dirs" />
+          <label class="switch"><input type="checkbox" v-model="form.watchNewMedia">定时巡检，补充遗漏通知</label>
+          <p>与自动下载页共用设置。首次只记录现有视频。</p>
+          <label v-if="form.watchNewMedia">巡检间隔（分钟）<input type="number" min="1" v-model.number="form.scanInterval"></label>
         </template>
         <template v-else-if="tab===2">
           <label class="switch"><input type="checkbox" v-model="form.backupExisting">替换字幕前备份原文件</label>
-          <p>填写字幕管理器容器内可读写的绝对路径。</p>
-          <label v-for="(name,key) in dirs" :key="key">{{ name }}<input v-model.trim="form[key]"></label>
+          <p>填写字幕管理器 Docker 容器内的路径，例如 /movies。宿主机路径仅在 Docker 挂载时使用。未使用的分类可留空。</p>
+          <label v-for="(name,key) in dirs" :key="key">{{ name }}<input v-model.trim="form[key]" :placeholder="defaults[key]"></label>
           <div class="pair">
             <label>最小视频大小（MB）<input type="number" min="0" v-model.number="form.minFileSize"></label>
             <label>扫描并发数<input type="number" min="1" max="10" v-model.number="form.maxConcurrent"></label>
@@ -78,7 +72,7 @@
           <SecretField v-model="form.plexToken" label="Plex 访问令牌" :configured="form.configuredSecrets?.includes('plexToken')" />
           <label class="switch"><input type="checkbox" v-model="form.plexRefreshAfterDownload">下载后刷新 Plex</label>
           <p class="warn" v-if="form.plexRefreshAfterDownload && (!form.plexServerUrl || !has('plexToken'))">配置服务器地址和令牌后才能刷新，字幕命名可独立使用。</p>
-          <label>本容器路径 = Plex 路径（每行一条）<textarea v-model="form.plexPathMappings" placeholder="/movies=/media/movies"></textarea></label>
+          <DirectoryPairs plex v-model="form.plexPathMappings" :form="form" :dirs="dirs" />
         </template>
       </fieldset>
     </div>
@@ -88,19 +82,22 @@
 <script setup>
 import { ref, computed, onMounted, nextTick } from 'vue'
 import { ElMessage } from 'element-plus'
+import DirectoryPairs from '../components/DirectoryPairs.vue'
+import NastoolStatus from '../components/NastoolStatus.vue'
 import SecretField from '../components/SecretField.vue'
 import api from '../utils/api'
 
 const tabs = ['自动下载','NASTool 联动','媒体库','字幕源','Plex']
 const sources = ['Shooter','ASSRT','OpenSubtitles','SubHD']
+const defaults={movieDir:'/movies',tvDir:'/tvshows',animeDir:'/anime'}
 const dirs = {movieDir:'电影',tvDir:'电视剧',animeDir:'动漫'}
 const tab = ref(0), form = ref(null), saved = ref(''), loading = ref(true), saving = ref(false)
 const advanced = ref(null)
 const has = key => form.value[key] == null ? form.value.configuredSecrets?.includes(key) : !!form.value[key]
-const status = ref(null), path = ref('')
+
 const dirty = computed(() => !!form.value && JSON.stringify(form.value) !== saved.value)
 const endpoint = new URL((api.defaults?.baseURL || '/api').replace(/\/$/,'') + '/webhook/nastool', location.href).href
-const example = JSON.stringify({event:'transfer.completed',target_path:'/media/movies/示例/示例.mkv'},null,2)
+const example = JSON.stringify({type:'transfer.finished',data:{target_path:'/downloads/Link/Movies/示例/示例.mkv'}},null,2)
 function reset(){ form.value = JSON.parse(saved.value) }
 async function load(){
   loading.value = true
@@ -108,7 +105,6 @@ async function load(){
     const {data} = await api.get('/settings')
     saved.value = JSON.stringify(data)
     reset()
-    check('')
   } catch { ElMessage.error('无法读取设置') }
   finally { loading.value = false }
 }
@@ -141,7 +137,7 @@ async function save(){
   }
   if ((f.nastoolPathMappings || '').split('\n').some(x=>x.trim() && !/^\s*\/[^=]+\s*=\s*\/\S.*$/.test(x))) {
     tab.value=1
-    return ElMessage.warning('路径映射应为 /来源目录=/目标目录')
+    return ElMessage.warning('请补全每一行的两个目录，或删除空行')
   }
   saving.value=true
   try {
@@ -152,13 +148,8 @@ async function save(){
     form.value = data.data?.settings || (await api.get('/settings')).data
     saved.value=JSON.stringify(form.value)
     ElMessage.success('设置已保存')
-    check('')
   } catch(e){ const msg=e.response?.data?.detail; ElMessage.error(typeof msg==='string' ? msg : '保存失败，请检查配置') }
   finally { saving.value=false }
-}
-async function check(value){
-  try { status.value=(await api.get('/webhook/nastool/test',{params:{path:value}})).data }
-  catch { status.value=null; ElMessage.error('无法读取联动状态') }
 }
 async function copy(){
   try { await navigator.clipboard.writeText(endpoint); ElMessage.success('地址已复制') }

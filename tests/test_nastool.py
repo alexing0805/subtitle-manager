@@ -107,3 +107,55 @@ async def test_shutdown_cancels_pending(handler):
     await handler.close()
     assert handler.poller.done()
     assert not handler._active_tasks
+
+
+@pytest.mark.asyncio
+async def test_native_transfer_and_simulation(handler, tmp_path, monkeypatch):
+    from backend import api_server
+    monkeypatch.setattr(api_server, "nastool_webhook_handler", handler)
+    remote = "/downloads/Link/Movies"
+    monkeypatch.setattr(settings, "NASTOOL_PATH_MAPPINGS", f"{remote}={tmp_path}")
+    video = tmp_path / "Example.2020.mkv"
+    video.write_bytes(b"movie")
+    payload = NASToolWebhookData.model_validate({
+        "type": "transfer.finished",
+        "data": {"file": "/downloads/cache/raw.mkv", "dest": remote,
+                 "target_path": f"{remote}/{video.name}", "media_info": {"type": "movie"}}
+    })
+    assert payload.event == "transfer.finished"
+    assert (await api_server.nastool_videos(str(tmp_path)))["entries"] == [
+        {"path": str(video), "folder": False}]
+    assert (await handler.handle_webhook(payload, "bad", True))["code"] == 403
+    assert not handler.history
+    assert (await api_server.nastool_webhook(payload, x_webhook_token="abc", simulate=True))["status"] == "success"
+    await drain(handler)
+    state = await api_server.nastool_webhook_test()
+    assert state["lastPush"] is None
+    assert state["history"][0]["origin"] == "模拟入库"
+    assert state["history"][0]["status"] == "success"
+    assert (await api_server.nastool_webhook(payload, x_webhook_token="abc"))["status"] == "success"
+    await drain(handler)
+    state = handler.diagnose()
+    assert state["lastPush"]["raw"] == f"{remote}/{video.name}"
+    assert state["lastPush"]["mapped"] == str(video)
+    assert state["lastPush"]["status"] == "success"
+
+
+@pytest.mark.asyncio
+async def test_failure_history_and_picker_boundary(handler, tmp_path):
+    (tmp_path / "outside").symlink_to(tmp_path.parent)
+    (tmp_path / "notes.txt").touch()
+    (tmp_path / "sample.mp4").touch()
+    assert not handler.browse(str(tmp_path))["entries"]
+    with pytest.raises(ValueError):
+        handler.browse(str(tmp_path / "outside"))
+    folder = tmp_path / "season"
+    folder.mkdir()
+    assert (await handler.handle_webhook(event("season"), "abc", True))["status"] == "error"
+    assert not handler._active_tasks
+    for i in range(22):
+        await handler.handle_webhook(event(f"outside/{i}.mkv"), "abc")
+    state = handler.diagnose()
+    assert len(state["history"]) == 20
+    assert state["lastPush"]["status"] == "failed"
+    assert not handler._active_tasks

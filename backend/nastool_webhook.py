@@ -5,7 +5,7 @@ NASTool Webhook 对接模块
 
 import logging
 from typing import Optional, Dict, Any
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, model_validator, PrivateAttr
 from backend.config import settings
 from backend.utils import has_chinese_subtitle
 from backend.nfo_parser import NFOParser
@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 class NASToolWebhookData(BaseModel):
     """NASTool Webhook 数据模型"""
+    _record: Optional[dict] = PrivateAttr(default=None)
     event: str  # 事件类型: download.completed, media.scraped, etc.
     title: Optional[str] = None
     year: Optional[int] = None
@@ -53,7 +54,12 @@ class NASToolWebhookData(BaseModel):
             return value
         nested = value.get("data")
         fields = {**(nested if isinstance(nested, dict) else {}), **value}
-        fields["event"] = fields.get("event") or fields.get("event_type")
+        event = value.get("event") or value.get("event_type")
+        if not event and isinstance(nested, dict) and value.get("type"):
+            event = value["type"]
+            # hsuyelin/nas-tools 的 type 是事件名，媒体类型在 data 内。
+            fields["type"] = nested.get("type")
+        fields["event"] = event or fields.get("event") or fields.get("event_type")
         fields["target_path"] = fields.get("target_path") or fields.get("dest_path") or fields.get("destination")
         return fields
 
@@ -88,6 +94,10 @@ class NASToolWebhookHandler:
         self.snapshots = {}
         self.identities = {}
         self.last = None
+        self.history = []
+        self.last_push = None
+        self.last_rejected = None
+        self.last_poll = None
         self.delay = 3
         self.attempts = 21
         self.slots = asyncio.Semaphore(2)
@@ -110,10 +120,37 @@ class NASToolWebhookHandler:
         return path.suffix.lower() in VIDEO_EXTENSIONS and not re.search(
             r"(?i)(?:^|[._ -])(?:sample|trailer)(?:$|[._ -])", path.stem)
 
+    def browse(self, directory):
+        roots = self.roots()
+        if not directory:
+            return dict(parent=None, entries=[dict(path=str(root), folder=True) for root in sorted(roots)])
+        folder = Path(directory).resolve()
+        if folder not in roots:
+            self.checked(folder)
+        entries = []
+        for child in folder.iterdir():
+            if child.name.startswith(".") or child.is_symlink():
+                continue
+            is_dir = child.is_dir()
+            if is_dir or (self.video(child) and child.is_file()):
+                entries.append(dict(path=str(child), folder=is_dir))
+        entries.sort(key=lambda item: (not item["folder"], item["path"]))
+        return dict(parent="" if folder in roots else str(folder.parent), entries=entries)
+
+    def remember(self, origin, event, raw, mapped=None):
+        record = dict(time=time.strftime("%m-%d %H:%M:%S"), origin=origin, event=event,
+                      raw=raw, mapped=mapped, status="pending", message="等待文件稳定")
+        self.history = [record, *self.history[:19]]
+        if origin == "NASTool":
+            self.last_push = record
+        return record
+
     def diagnose(self, path=None):
         result = dict(enabled=settings.NASTOOL_ENABLED, autoDownload=settings.AUTO_DOWNLOAD,
                       supported_events=self.supported_events, endpoint="/api/webhook/nastool",
-                      method="POST", pending=len(self._active_tasks), last=self.last)
+                      method="POST", pending=len(self._active_tasks), last=self.last,
+                      history=[r.copy() for r in self.history], lastPush=self.last_push and self.last_push.copy(),
+                      lastPoll=self.last_poll, lastRejected=self.last_rejected)
         try:
             if path:
                 target = self.checked(Path(self._apply_path_mappings(path)))
@@ -122,6 +159,10 @@ class NASToolWebhookHandler:
                     raise ValueError("路径不可读或尚未入库")
                 if not target.is_dir() and not (target.is_file() and self.video(target)):
                     raise ValueError("不是支持的视频文件")
+                if target.is_file():
+                    result["hasSubtitle"] = has_chinese_subtitle(str(target))
+                    if target.stat().st_size < max(1, settings.MIN_FILE_SIZE_MB * 1024**2):
+                        raise ValueError("视频小于最小文件大小")
                 if not os.access(target if target.is_dir() else target.parent, os.W_OK):
                     raise ValueError("字幕目录不可写")
             if not settings.NASTOOL_ENABLED or not settings.AUTO_DOWNLOAD:
@@ -132,30 +173,49 @@ class NASToolWebhookHandler:
         except (ValueError, OSError, RuntimeError) as exc:
             return dict(result, status="warning", message=str(exc))
 
-    async def handle_webhook(self, data, token=None):
+    async def handle_webhook(self, data, token=None, simulate=False):
         if not settings.NASTOOL_ENABLED:
             return dict(status="disabled", message="NASTool 对接未启用")
         if settings.NASTOOL_WEBHOOK_TOKEN and token != settings.NASTOOL_WEBHOOK_TOKEN:
+            if not simulate:
+                self.last_rejected = time.strftime("%m-%d %H:%M:%S")
             return dict(status="error", code=403, message="安全令牌验证失败")
-        if not settings.AUTO_DOWNLOAD:
-            return dict(status="disabled", message="自动下载未开启")
         if self._normalize_event(data.event) not in self.supported_events:
             return dict(status="ignored", message="不支持的事件")
+        if not simulate:
+            self.last_rejected = None
         raw = self._extract_file_path(data)
+        record = self.remember("模拟入库" if simulate else "NASTool", data.event, raw)
+        data._record = record
+
+        def finish(status, message):
+            record.update(status="failed" if status == "error" else status, message=message)
+            return dict(status=status, message=message)
+
+        if not settings.AUTO_DOWNLOAD:
+            return finish("disabled", "自动下载未开启")
         if not raw:
-            return dict(status="error", message="缺少入库路径")
+            return finish("error", "缺少入库路径")
         try:
-            path = await asyncio.to_thread(self.checked, Path(self._apply_path_mappings(raw)))
+            record["mapped"] = self._apply_path_mappings(raw)
+            path = await asyncio.to_thread(self.checked, Path(record["mapped"]))
             if (path.is_dir() and data.file_name and Path(data.file_name).name == data.file_name
                     and not (data.target_path or data.transfer_path)):
                 path = self.checked(path / data.file_name)
+            record["mapped"] = str(path)
+            if simulate:
+                if not path.is_file() or not self.video(path):
+                    return finish("error", "模拟入库只能选择单个已有视频")
+                check = await asyncio.to_thread(self.diagnose, raw)
+                if check["status"] != "ok":
+                    return finish("error", check["message"])
             if path.is_file() and not self.video(path):
-                return dict(status="ignored", message="不支持的视频文件")
+                return finish("ignored", "不支持的视频文件")
             if not self.enqueue(path, data):
-                return dict(status="ignored", message="任务正在处理中")
+                return finish("ignored", "任务正在处理中")
             return dict(status="success", message="已排队，等待文件稳定", path=str(path))
         except (ValueError, OSError, RuntimeError) as exc:
-            return dict(status="error", message=str(exc))
+            return finish("error", str(exc))
 
     def enqueue(self, path, data=None):
         key = str(path)
@@ -167,7 +227,10 @@ class NASToolWebhookHandler:
         return True
 
     def report(self, path, message, status, data):
-        origin = "NASTool" if data else "新增巡检"
+        record = data._record if data else self.remember("新增巡检", "watch", None, str(path))
+        if record:
+            record.update(status=status, message=message)
+        origin = record["origin"] if record else "NASTool"
         self.last = f"{time.strftime('%m-%d %H:%M')} · {origin} · {message} · {path.name}"
         self.subtitle_manager._record_activity("download", self.last, status)
 
@@ -198,7 +261,13 @@ class NASToolWebhookHandler:
                 if current and current == previous:
                     if isinstance(current[0], Path):
                         for child in current:
-                            self.enqueue(child, None if data is None else NASToolWebhookData(event=data.event))
+                            item = NASToolWebhookData(event=data.event) if data else None
+                            if item and self.enqueue(child, item):
+                                item._record = self.remember("目录子任务", data.event, data._record["raw"], str(child))
+                            elif not item:
+                                self.enqueue(child)
+                        if data and data._record:
+                            data._record.update(status="completed", message=f"目录内发现 {len(current)} 个视频")
                         return
                     async with self.slots:
                         if not settings.AUTO_DOWNLOAD or not (settings.NASTOOL_ENABLED if data else settings.WATCH_NEW_MEDIA):
@@ -212,6 +281,8 @@ class NASToolWebhookHandler:
                         if await asyncio.to_thread(has_chinese_subtitle, str(path)):
                             self.report(path, "已有中文字幕", "completed", data)
                             return
+                        if data and data._record:
+                            data._record.update(message="搜索和下载中")
                         info = await asyncio.to_thread(NFOParser.get_video_info_with_nfo, str(path))
                         if data:
                             extra = self._build_video_info(data, str(path))
@@ -233,6 +304,10 @@ class NASToolWebhookHandler:
         except Exception:
             logger.exception("自动下载失败 %s", path)
             self.report(path, "处理异常，请查看日志", "failed", data)
+
+        finally:
+            if data and data._record and data._record["status"] == "pending":
+                data._record.update(status="cancelled", message="已停止")
 
     def inventory(self, root):
         def raise_error(error):
@@ -265,6 +340,7 @@ class NASToolWebhookHandler:
             for path in files - self.snapshots[root]:
                 self.enqueue(path)
             self.snapshots[root] = files
+            self.last_poll = time.strftime("%m-%d %H:%M:%S")
 
     async def watch(self):
         while True:

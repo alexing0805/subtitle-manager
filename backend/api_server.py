@@ -1114,11 +1114,19 @@ async def test_tmdb_api(request: TMDBTestRequest):
 
 @app.post("/api/webhook/nastool")
 async def nastool_webhook(data: NASToolWebhookData, token: Optional[str] = None,
-                          x_webhook_token: Optional[str] = Header(None)):
-    result = await nastool_webhook_handler.handle_webhook(data, x_webhook_token or token)
+                          x_webhook_token: Optional[str] = Header(None), simulate: bool = False):
+    result = await nastool_webhook_handler.handle_webhook(data, x_webhook_token or token, simulate)
     if result["status"] == "error":
         raise HTTPException(status_code=result.get("code", 400), detail=result["message"])
     return result
+
+
+@app.get("/api/webhook/nastool/videos")
+async def nastool_videos(directory: str = ""):
+    try:
+        return await asyncio.to_thread(nastool_webhook_handler.browse, directory)
+    except (ValueError, RuntimeError, OSError):
+        raise HTTPException(status_code=400, detail="目录不可用，请检查媒体库挂载和权限")
 
 
 @app.get("/api/webhook/nastool/test")
