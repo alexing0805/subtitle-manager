@@ -2,11 +2,10 @@
   <div class="batch-upload">
     <header class="page-header">
       <h1 class="page-title">批量上传字幕</h1>
-      <p class="page-subtitle">为电视剧或动漫批量上传并匹配字幕文件</p>
     </header>
 
     <!-- 步骤条 -->
-    <div class="steps-container apple-card">
+    <div class="steps-container">
       <el-steps :active="currentStep" finish-status="success">
         <el-step title="选择剧集" description="选择要上传字幕的电视剧" />
         <el-step title="匹配文件" description="将字幕文件与剧集匹配" />
@@ -23,7 +22,7 @@
           <el-radio-button label="tv">电视剧</el-radio-button>
           <el-radio-button label="anime">动漫</el-radio-button>
         </el-radio-group>
-        
+
         <el-select
           v-model="selectedShow"
           filterable
@@ -49,7 +48,7 @@
             <h4>{{ selectedShowData.name }}</h4>
             <el-tag v-if="selectedShowData.year" type="info">{{ selectedShowData.year }}</el-tag>
           </div>
-          
+
           <div class="seasons-tabs">
             <div
               v-for="season in selectedShowData.seasons"
@@ -70,7 +69,7 @@
                 有字幕: {{ episodesWithSubtitle }} / 无字幕: {{ episodesWithoutSubtitle }}
               </span>
             </div>
-            
+
             <el-table :data="currentSeason.episodes" style="width: 100%">
               <el-table-column prop="episodeNumber" label="集数" width="80">
                 <template #default="{ row }">
@@ -102,7 +101,7 @@
     <div v-if="currentStep === 1" class="step-content">
       <div class="apple-card" style="padding: 24px;">
         <h3 class="step-title">上传并匹配字幕文件</h3>
-        
+
         <div class="upload-area">
           <el-upload
             ref="uploadRef"
@@ -191,7 +190,7 @@
     <div v-if="currentStep === 2" class="step-content">
       <div class="apple-card" style="padding: 24px;">
         <h3 class="step-title">确认上传</h3>
-        
+
         <div class="confirm-summary">
           <div class="summary-item">
             <span class="summary-label">电视剧:</span>
@@ -230,8 +229,8 @@
 
         <div class="upload-progress" v-if="isUploading">
           <h4>上传进度</h4>
-          <el-progress 
-            :percentage="uploadProgress" 
+          <el-progress
+            :percentage="uploadProgress"
             :status="uploadStatus"
             :stroke-width="8"
           />
@@ -242,9 +241,9 @@
           <button class="apple-button secondary" @click="prevStep" :disabled="isUploading">
             上一步
           </button>
-          <button 
-            class="apple-button" 
-            @click="handleUpload" 
+          <button
+            class="apple-button"
+            @click="handleUpload"
             :disabled="confirmedMatches.length === 0 || isUploading"
           >
             {{ isUploading ? '上传中...' : '开始上传' }}
@@ -256,6 +255,18 @@
 </template>
 
 <script setup>
+import { ElButton, ElIcon, ElOption, ElProgress, ElRadioButton, ElRadioGroup, ElSelect, ElStep, ElSteps, ElTable, ElTableColumn, ElTag, ElUpload } from 'element-plus'
+import 'element-plus/es/components/button/style/css'
+import 'element-plus/es/components/icon/style/css'
+import 'element-plus/es/components/progress/style/css'
+import 'element-plus/es/components/radio/style/css'
+import 'element-plus/es/components/radio-group/style/css'
+import 'element-plus/es/components/select/style/css'
+import 'element-plus/es/components/steps/style/css'
+import 'element-plus/es/components/table/style/css'
+import 'element-plus/es/components/tag/style/css'
+import 'element-plus/es/components/upload/style/css'
+
 import { ref, computed, onMounted } from 'vue'
 import { useSubtitleStore } from '../stores/subtitle'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -352,7 +363,7 @@ function handleFileChange(file) {
   if (existingIndex !== -1) {
     fileMatches.value.splice(existingIndex, 1)
   }
-  
+
   // 自动匹配
   if (parsedInfo && currentSeason.value) {
     const matchedEpisode = currentSeason.value.episodes.find(
@@ -363,7 +374,7 @@ function handleFileChange(file) {
       match.episode = matchedEpisode
     }
   }
-  
+
   fileMatches.value.push(match)
 }
 
@@ -444,18 +455,18 @@ async function handleUpload() {
     }
   })
   formData.append('matches', JSON.stringify(matches))
-  
+
   try {
     uploadStatusText.value = '正在上传字幕文件...'
-    
+
     const interval = setInterval(() => {
       if (uploadProgress.value < 90) {
         uploadProgress.value += 10
       }
     }, 200)
-    
+
     const response = await store.batchUploadSubtitles(formData)
-    
+
     clearInterval(interval)
     uploadProgress.value = 100
     uploadStatus.value = response.success ? 'success' : 'warning'
@@ -470,7 +481,7 @@ async function handleUpload() {
     } else {
       ElMessage.success(response.message || '字幕上传成功')
     }
-    
+
     setTimeout(() => {
       currentStep.value = 0
       resetForm()
@@ -506,325 +517,3 @@ function resetForm() {
   uploadStatusText.value = ''
 }
 </script>
-
-<style scoped>
-.batch-upload {
-  max-width: 1000px;
-}
-
-.steps-container {
-  padding: 32px;
-  margin-bottom: 32px;
-}
-
-.step-content {
-  margin-bottom: 32px;
-}
-
-.step-title {
-  font-size: 18px;
-  font-weight: 600;
-  margin-bottom: 20px;
-  color: #1d1d1f;
-}
-
-.show-option {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.show-name {
-  font-weight: 500;
-}
-
-.show-meta {
-  font-size: 12px;
-  color: #86868b;
-}
-
-.show-info {
-  margin-top: 24px;
-  padding-top: 24px;
-  border-top: 1px solid rgba(0, 0, 0, 0.06);
-}
-
-.info-header {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 20px;
-}
-
-.info-header h4 {
-  font-size: 18px;
-  font-weight: 600;
-}
-
-.seasons-tabs {
-  display: flex;
-  gap: 8px;
-  margin-bottom: 20px;
-  flex-wrap: wrap;
-}
-
-.season-tab {
-  padding: 8px 16px;
-  border-radius: 8px;
-  background: rgba(0, 0, 0, 0.04);
-  cursor: pointer;
-  transition: all 0.2s ease;
-  font-size: 14px;
-}
-
-.season-tab:hover {
-  background: rgba(0, 0, 0, 0.08);
-}
-
-.season-tab.active {
-  background: #0071e3;
-  color: white;
-}
-
-.episode-count {
-  font-size: 12px;
-  opacity: 0.7;
-  margin-left: 4px;
-}
-
-.episodes-list {
-  margin-top: 16px;
-}
-
-.episodes-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 12px;
-  font-size: 14px;
-  color: #86868b;
-}
-
-.subtitle-status {
-  display: flex;
-  gap: 12px;
-}
-
-.episode-number {
-  font-weight: 600;
-  color: #0071e3;
-}
-
-.step-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 12px;
-  margin-top: 24px;
-  padding-top: 24px;
-  border-top: 1px solid rgba(0, 0, 0, 0.06);
-}
-
-.upload-area {
-  margin-bottom: 24px;
-}
-
-.upload-area :deep(.el-upload-dragger) {
-  background: rgba(0, 113, 227, 0.04);
-  border: 2px dashed rgba(0, 113, 227, 0.2);
-  border-radius: 16px;
-  padding: 40px;
-}
-
-.upload-area :deep(.el-upload-dragger:hover) {
-  border-color: #0071e3;
-  background: rgba(0, 113, 227, 0.08);
-}
-
-.upload-icon {
-  font-size: 48px;
-  color: #0071e3;
-  margin-bottom: 16px;
-}
-
-.upload-text {
-  text-align: center;
-}
-
-.upload-text p {
-  margin: 0;
-  color: #1d1d1f;
-}
-
-.upload-hint {
-  font-size: 13px;
-  color: #86868b;
-  margin-top: 8px !important;
-}
-
-.matching-section {
-  margin-top: 24px;
-}
-
-.matching-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 16px;
-}
-
-.matching-header h4 {
-  font-size: 16px;
-  font-weight: 600;
-}
-
-.matching-stats {
-  display: flex;
-  gap: 8px;
-}
-
-.matching-list {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.match-item {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 16px;
-  background: rgba(0, 0, 0, 0.02);
-  border-radius: 12px;
-  border: 1px solid transparent;
-  transition: all 0.2s ease;
-}
-
-.match-item.matched {
-  background: rgba(52, 199, 89, 0.04);
-  border-color: rgba(52, 199, 89, 0.2);
-}
-
-.file-info {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-}
-
-.file-icon {
-  font-size: 24px;
-  color: #0071e3;
-}
-
-.file-details {
-  min-width: 0;
-}
-
-.filename {
-  font-weight: 500;
-  color: #1d1d1f;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.parsed-info {
-  font-size: 12px;
-  color: #0071e3;
-  margin-top: 2px;
-}
-
-.match-arrow {
-  color: #86868b;
-}
-
-.match-status {
-  width: 24px;
-  display: flex;
-  justify-content: center;
-}
-
-.status-icon {
-  font-size: 20px;
-}
-
-.status-icon.success {
-  color: #34c759;
-}
-
-.status-icon.pending {
-  color: #ff9500;
-}
-
-.confirm-summary {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 16px;
-  margin-bottom: 24px;
-  padding: 20px;
-  background: rgba(0, 0, 0, 0.02);
-  border-radius: 12px;
-}
-
-.summary-item {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.summary-label {
-  font-size: 13px;
-  color: #86868b;
-}
-
-.summary-value {
-  font-size: 16px;
-  font-weight: 600;
-  color: #1d1d1f;
-}
-
-.confirm-list {
-  margin-bottom: 24px;
-}
-
-.confirm-list h4 {
-  font-size: 16px;
-  font-weight: 600;
-  margin-bottom: 12px;
-}
-
-.upload-progress {
-  margin-bottom: 24px;
-  padding: 20px;
-  background: rgba(0, 113, 227, 0.04);
-  border-radius: 12px;
-}
-
-.upload-progress h4 {
-  font-size: 14px;
-  font-weight: 600;
-  margin-bottom: 12px;
-}
-
-.progress-text {
-  text-align: center;
-  margin-top: 12px;
-  font-size: 14px;
-  color: #86868b;
-}
-
-@media (max-width: 768px) {
-  .confirm-summary {
-    grid-template-columns: 1fr;
-  }
-  
-  .match-item {
-    flex-wrap: wrap;
-  }
-  
-  .match-arrow {
-    display: none;
-  }
-}
-</style>

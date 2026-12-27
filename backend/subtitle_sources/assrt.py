@@ -1,9 +1,9 @@
 import asyncio
 import gzip
 import hashlib
-import io
 import random
 from typing import Dict, List
+from urllib.parse import urljoin, urlsplit
 
 import aiohttp
 from bs4 import BeautifulSoup
@@ -140,84 +140,72 @@ class AssrtSource(BaseSubtitleSource):
             or lower_url.endswith((".zip", ".gz", ".rar", ".7z", ".srt", ".ass", ".ssa", ".vtt"))
         )
 
+    def _file_link(self, html: str, detail_url: str) -> str | None:
+        soup = BeautifulSoup(html, "html.parser")
+        for link in soup.select('a[href]'):
+            url = urljoin(detail_url, link["href"])
+            parsed = urlsplit(url)
+            host = parsed.hostname or ""
+            if parsed.scheme != "https" or not (host == "assrt.net" or host.endswith(".assrt.net")):
+                continue
+            if self._is_direct_download_url(parsed.path):
+                return url
+        return None
+
+    async def _fetch_file(self, session, url, referer):
+        """Retry the original link so Assrt can issue a fresh file redirect."""
+        timeout = aiohttp.ClientTimeout(total=13, connect=6)
+        for attempt in range(3):
+            try:
+                async with session.get(url, headers={"Referer": referer}, timeout=timeout) as response:
+                    if response.status != 200:
+                        self.last_error = f"Assrt 文件下载失败（HTTP {response.status}）"
+                        self.unavailable = response.status in (403, 429)
+                        return None
+                    return await response.read()
+            except (aiohttp.ClientSSLError, aiohttp.ServerFingerprintMismatch):
+                raise
+            except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, asyncio.TimeoutError):
+                if attempt == 2:
+                    raise
+                logger.warning(f"Assrt 文件传输中断，重试 {attempt + 1}/2")
+                await asyncio.sleep(0.5 * 2 ** attempt)
+
     async def download(self, subtitle_result: SubtitleResult, save_path: str) -> bool | str:
-        """Download a subtitle file from Assrt."""
+        self.unavailable = False
+        self.last_error = None
         try:
             async with aiohttp.ClientSession(headers=self.headers) as session:
-                download_url = subtitle_result.download_url
-
-                if not self._is_direct_download_url(download_url):
-                    async with session.get(download_url, timeout=30) as response:
+                url = subtitle_result.download_url
+                referer = self.headers["Referer"]
+                if not self._is_direct_download_url(url):
+                    async with session.get(url, timeout=12) as response:
                         if response.status != 200:
-                            logger.error(f"Assrt detail page failed: {response.status}")
+                            self.last_error = f"Assrt 详情页访问失败（HTTP {response.status}）"
+                            return False
+                        referer = str(response.url)
+                        url = self._file_link(await response.text(), referer)
+                        if not url:
+                            self.last_error = "Assrt 详情页未找到下载链接"
                             return False
 
-                        html = await response.text()
-                        soup = BeautifulSoup(html, "html.parser")
-                        download_url = None
-
-                        # Try to find download link by href containing .zip or download path
-                        for link in soup.find_all("a", href=True):
-                            href = link["href"]
-                            if ".zip" in href.lower() or ("/download/" in href.lower()):
-                                download_url = href
-                                break
-
-                        # Fallback: look for btn-download class
-                        if not download_url:
-                            download_btn = soup.find("a", class_="btn-download")
-                            if download_btn:
-                                download_url = download_btn.get("href")
-
-                        # Fallback: look for link text containing download-related keywords
-                        if not download_url:
-                            for link in soup.find_all("a"):
-                                text = link.get_text(strip=True)
-                                if any(kw in text for kw in ["下载字幕", "立即下载", "Download", "下载"]) and link.get("href"):
-                                    href = link["href"]
-                                    if "/download/" in href or href.endswith(".zip"):
-                                        download_url = href
-                                        break
-
-                        if not download_url:
-                            logger.error("Assrt download link not found in HTML (url=%s)", subtitle_result.download_url)
-                            return False
-
-                        if not download_url.startswith("http"):
-                            download_url = self.base_url + download_url
-                else:
-                    logger.info(f"Assrt direct download URL detected: {download_url}")
-
-                async with session.get(download_url, timeout=30) as file_response:
-                    if file_response.status != 200:
-                        logger.error(f"Assrt file download failed: {file_response.status}")
-                        return False
-
-                    content = await file_response.read()
-
-                    # Assrt may return gzip-compressed subtitle data directly
-                    if content[:2] == b"\x1f\x8b":
-                        logger.info("Assrt: detected gzip content, decompressing")
-                        try:
-                            content = gzip.GzipFile(fileobj=io.BytesIO(content)).read()
-                        except Exception as exc:
-                            logger.error(f"Assrt gzip decompress failed: {exc}")
-                            return False
-
-                    saved_path = await self._save_download_content(
-                        content,
-                        save_path,
-                        file_url=download_url,
-                        preferred_format=subtitle_result.file_format,
-                    )
-                    if saved_path:
-                        logger.info(f"Subtitle downloaded: {saved_path}")
-                        return saved_path
-                    logger.error("Assrt subtitle save failed")
+                content = await self._fetch_file(session, url, referer)
+                if content is None:
                     return False
+                if content.startswith(b"\x1f\x8b"):
+                    content = gzip.decompress(content)
+                saved = await self._save_download_content(
+                    content, save_path, file_url=url, preferred_format=subtitle_result.file_format,
+                )
+                if saved:
+                    return saved
+                self.last_error = self.last_error or "Assrt 文件无效或无法保存"
         except asyncio.TimeoutError:
-            logger.error("Assrt download timed out")
+            self.last_error = "Assrt 下载超时，请稍后重试或选择其他字幕源"
+        except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError) as exc:
+            self.last_error = "无法连接 Assrt 下载服务器，请稍后重试或选择其他字幕源"
+            logger.warning(f"{self.last_error}: {type(exc).__name__}")
         except Exception as exc:
-            logger.error(f"Assrt download error: {exc}")
-
+            self.last_error = "Assrt 下载失败，请检查字幕文件或保存路径"
+            logger.error(f"Assrt download error: {type(exc).__name__}")
         return False

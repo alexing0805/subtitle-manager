@@ -195,6 +195,14 @@ class SubtitleManager:
             else:
                 logger.warning(f"监控目录不存在: {watch_dir}")
 
+        if not settings.AUTO_DOWNLOAD:
+            self._scan_progress.update(
+                isScanning=False, phase="complete", progress=100,
+                message=f"扫描完成，发现 {len(all_video_files)} 个视频，自动下载已关闭",
+            )
+            self._record_activity("scan", self._scan_progress["message"], "success")
+            return
+
         # 过滤已处理的文件
         new_files = []
         for video_path in all_video_files:
@@ -202,7 +210,7 @@ class SubtitleManager:
             if file_hash not in self.processed_files:
                 # 检查失败次数
                 fail_count = self.failed_files.get(file_hash, 0)
-                if fail_count < 3:  # 最多重试3次
+                if fail_count < 3 or self._retry_due(file_hash):
                     new_files.append(video_path)
                 else:
                     logger.debug(f"跳过失败次数过多的文件: {video_path}")
@@ -257,9 +265,9 @@ class SubtitleManager:
         })
 
     def _scan_watch_dir(self, watch_dir: str) -> List[str]:
-        """Walk one watch directory and update tree progress for the frontend."""
+        """Walk one watch directory and update scan counters."""
         video_files: List[str] = []
-        tree_map: Dict[str, Dict[str, Any]] = {}
+
 
         for root, _dirs, files in os.walk(watch_dir):
             media_files = []
@@ -273,9 +281,9 @@ class SubtitleManager:
             self._scan_progress["currentPath"] = root
             self._scan_progress["currentFile"] = root
             self._scan_progress["currentPathMediaCount"] = len(media_files)
-            self._scan_progress["totalDiscoveredMedia"] = len(video_files)
+            self._scan_progress["totalDiscoveredMedia"] += len(media_files)
             self._scan_progress["message"] = f"正在扫描 {root}"
-            self._record_scan_tree_node(tree_map, watch_dir, root, len(media_files))
+            self._scan_progress["progress"] = min(35, self._scan_progress["scannedDirectories"] * 7)
 
         return video_files
 
@@ -291,56 +299,6 @@ class SubtitleManager:
             return False
         return True
 
-    def _record_scan_tree_node(self, tree_map: Dict[str, Dict[str, Any]], watch_dir: str, root: str, media_count: int):
-        """Build a nested scan tree snapshot for frontend visualization."""
-        relative_root = os.path.relpath(root, watch_dir)
-        segments = [] if relative_root == "." else relative_root.split(os.sep)
-        current_path = watch_dir
-        parent_key = None
-
-        for index, segment in enumerate([os.path.basename(watch_dir.rstrip(os.sep)) or watch_dir] + segments):
-            node_key = current_path if index == 0 else os.path.join(parent_key, segment)
-            if node_key not in tree_map:
-                tree_map[node_key] = {
-                    "key": node_key,
-                    "name": segment,
-                    "path": watch_dir if index == 0 else os.path.join(watch_dir, *segments[:index]),
-                    "mediaCount": 0,
-                    "children": [],
-                }
-                if parent_key and tree_map[node_key] not in tree_map[parent_key]["children"]:
-                    tree_map[parent_key]["children"].append(tree_map[node_key])
-            if index == len(segments):
-                tree_map[node_key]["mediaCount"] = media_count
-            parent_key = node_key
-            if index < len(segments):
-                current_path = os.path.join(current_path, segments[index])
-
-        self._scan_progress["tree"] = self._serialize_scan_tree(tree_map, watch_dir)
-        discovered = max(self._scan_progress["totalDiscoveredMedia"], 1)
-        raw_progress = (self._scan_progress["scannedDirectories"] * 7) + (self._scan_progress["totalDiscoveredMedia"] / discovered * 18)
-        self._scan_progress["progress"] = min(35, int(raw_progress))
-
-    def _serialize_scan_tree(self, tree_map: Dict[str, Dict[str, Any]], watch_dir: str) -> List[Dict[str, Any]]:
-        """Return a stable tree structure rooted at the current watch directory."""
-        root_key = watch_dir
-        root_node = tree_map.get(root_key)
-        if not root_node:
-            return self._scan_progress.get("tree", [])
-        return [self._clone_scan_tree_node(root_node)]
-
-    def _clone_scan_tree_node(self, node: Dict[str, Any]) -> Dict[str, Any]:
-        children = sorted(node.get("children", []), key=lambda child: child.get("name", "").lower())
-        total_count = node.get("mediaCount", 0) + sum(child.get("totalCount", child.get("mediaCount", 0)) for child in children)
-        return {
-            "key": node["key"],
-            "name": node["name"],
-            "path": node["path"],
-            "mediaCount": node.get("mediaCount", 0),
-            "totalCount": total_count,
-            "children": [self._clone_scan_tree_node(child) for child in children],
-        }
-    
     def _get_file_hash(self, video_path: str) -> str:
         """获取文件标识（路径+大小+修改时间）"""
         try:
@@ -383,55 +341,14 @@ class SubtitleManager:
                 self._record_failure(file_hash)
                 return False
             
-            # 按评分排序
-            subtitles.sort(key=lambda x: x.score, reverse=True)
-            
-            # 尝试下载最佳匹配的字幕
-            for subtitle in subtitles[:3]:  # 尝试前3个
-                logger.info(f"尝试下载字幕: {subtitle.title} (来源: {subtitle.source}, 匹配度: {subtitle.score:.2f})")
-                
-                save_path = get_subtitle_save_path(video_path, subtitle.language)
-                
-                source = get_source(subtitle.source.lower())
-                if source:
-                    before_paths = set(self._get_subtitle_candidates(video_path))
-                    await self._throttle_auto_requests("下载字幕", video_info['name'])
-                    download_state = await source.download(subtitle, save_path)
-                    if download_state:
-                        actual_path = self._resolve_downloaded_subtitle_path(
-                            download_result=download_state,
-                            video_path=video_path,
-                            requested_path=save_path,
-                            before_paths=before_paths,
-                        )
-                        if not actual_path:
-                            logger.warning("字幕下载成功但未找到保存文件，尝试下一个结果")
-                            continue
-                        normalized = self._normalize_downloaded_subtitle(video_path, actual_path)
-                        plex_refresh = await self._refresh_plex_media(video_path)
-                        # 验证下载的字幕
-                        if has_chinese_subtitle(video_path):
-                            self._mark_cached_video_has_subtitle(video_path, True)
-                            logger.info(f"字幕下载并验证成功: {normalized['path']} (plex={plex_refresh})")
-                            self.processed_files.add(file_hash)
-                            # 记录活动时间
-                            self.file_timestamps[file_hash] = datetime.now().isoformat()
-                            # 记录活动
-                            video_name = video_info.get('name', os.path.basename(video_path))
-                            self._record_activity('download', f'下载字幕成功: {video_name}', 'success')
-                            # 清除失败记录
-                            if file_hash in self.failed_files:
-                                del self.failed_files[file_hash]
-                            return True
-                        else:
-                            logger.warning(f"下载的字幕验证失败，尝试下一个")
-                            # 删除无效字幕文件
-                            try:
-                                if os.path.exists(actual_path):
-                                    os.remove(actual_path)
-                            except:
-                                pass
-            
+            winner = await self._download_ranked(video_path, video_info, subtitles)
+            if winner:
+                self.processed_files.add(file_hash)
+                self.file_timestamps[file_hash] = datetime.now().isoformat()
+                self.failed_files.pop(file_hash, None)
+                self._record_activity('download', f"下载字幕成功: {video_info['name']}", 'success', winner.source)
+                return True
+
             logger.error(f"所有字幕源均下载失败: {video_info['name']}")
             self._record_failure(file_hash)
             return False
@@ -447,11 +364,76 @@ class SubtitleManager:
             base_progress = 35
             self._scan_progress["progress"] = min(99, base_progress + int((processed / total_files) * 64))
     
-    async def _search_subtitles(self, video_info: dict) -> List[SubtitleResult]:
+    @staticmethod
+    def _download_order(results):
+        """Keep the reranker's first choice, then try a different source before retrying."""
+        first, rest = {}, []
+        seen = set()
+        for item in results:
+            name = item.source.lower()
+            key = (name, str(item.download_url or item.id))
+            if key in seen:
+                continue
+            seen.add(key)
+            if name in first:
+                rest.append(item)
+            else:
+                first[name] = item
+        return [*first.values(), *rest]
+
+    async def _download_ranked(self, video_path, video_info, results):
+        """Shared by library scans and NASTool. Never change a manual selection."""
+        blocked = set()
+        attempts = 0
+        limit = max(3, len(settings.get_subtitle_sources()))
+        label = video_info.get("name") or os.path.basename(video_path)
+        for item in self._download_order(results):
+            name = item.source.lower()
+            if name in blocked or item.score < 0.45:
+                continue
+            source = get_source(name)
+            if not source:
+                continue
+            if attempts >= limit:
+                break
+            attempts += 1
+            path = get_subtitle_save_path(video_path, item.language.lower(), settings.PLEX_NAMING_FORMAT)
+            before = set(self._get_subtitle_candidates(video_path))
+            await self._throttle_auto_requests("下载字幕", label)
+            try:
+                saved = await asyncio.wait_for(source.download(item, path), timeout=60)
+            except Exception as exc:
+                logger.warning(f"{name} 下载异常 ({type(exc).__name__})，切换字幕源")
+                blocked.add(name)
+                continue
+            if not saved:
+                reason = getattr(source, "last_error", None)
+                logger.warning(f"{name} 下载失败: {reason or '没有可用文件'}")
+                if getattr(source, "unavailable", False):
+                    blocked.add(name)
+                continue
+            actual = self._resolve_downloaded_subtitle_path(saved, video_path, path, before)
+            if not actual:
+                continue
+            normalized = self._normalize_downloaded_subtitle(video_path, actual)
+            if normalized["path"].lower().endswith((".7z", ".rar", ".zip")):
+                continue
+            if not has_chinese_subtitle(video_path):
+                logger.warning(f"{name} 文件未通过字幕验证")
+                continue
+            self._mark_cached_video_has_subtitle(video_path, True)
+            await self._refresh_plex_media(video_path)
+            logger.info(f"字幕下载成功: {label} ({item.source})")
+            return item
+        return None
+
+    async def _search_subtitles(self, video_info: dict, only_source: str = None) -> List[SubtitleResult]:
         """从多个源搜索字幕，使用 NFO 和 TMDB 信息增强搜索结果"""
         all_results = []
 
-        subtitle_sources = settings.get_subtitle_sources()
+        subtitle_sources = list(dict.fromkeys(name.lower() for name in settings.get_subtitle_sources()))
+        if only_source:
+            subtitle_sources = [name for name in subtitle_sources if name == only_source.lower()]
         logger.info(f"开始搜索字幕，视频: {video_info.get('name')}, 可用字幕源: {subtitle_sources}")
 
         # 检查是否有 NFO 信息
@@ -520,50 +502,22 @@ class SubtitleManager:
         # 导入熔断器
         from backend.subtitle_sources import get_circuit_breaker, CircuitBreakerOpen
 
-        for source_name in subtitle_sources:
-            source = get_source(source_name)
-            if not source:
-                logger.warning(f"字幕源未找到: {source_name}")
-                continue
-
-            # 检查熔断器状态
-            breaker = get_circuit_breaker(source_name)
-            if breaker.is_open:
-                logger.info(f"字幕源 {source_name} 熔断器已断开，跳过搜索")
-                continue
-
-            logger.info(f"使用字幕源: {source_name} (熔断器状态: {breaker._state})")
-
-            async def search_with_circuit_break(source_name: str, source_obj):
-                """带熔断器保护的搜索"""
-                breaker = get_circuit_breaker(source_name)
-                try:
-                    if not await breaker.can_proceed():
-                        raise CircuitBreakerOpen(f"字幕源 {source_name} 熔断器已断开")
-                    result = await source_obj.search(video_info)
-                    breaker.record_success()
-                    return result
-                except CircuitBreakerOpen:
-                    raise
-                except asyncio.TimeoutError:
-                    breaker.record_failure()
-                    raise
-                except Exception as e:
-                    breaker.record_failure()
-                    raise
-
-            # 包装搜索函数，添加超时
-            timeout = source_timeouts.get(source_name.lower(), 15)
+        async def search_one(name, source):
+            breaker = get_circuit_breaker(name)
+            if not await breaker.can_proceed():
+                raise CircuitBreakerOpen(name)
             try:
-                task = asyncio.create_task(
-                    asyncio.wait_for(
-                        search_with_circuit_break(source_name, source),
-                        timeout=timeout
-                    )
-                )
-                tasks.append((source_name, task))
-            except Exception as e:
-                logger.error(f"创建字幕源 {source_name} 搜索任务失败: {e}")
+                results = await asyncio.wait_for(source.search(video_info), source_timeouts.get(name, 15))
+            except Exception:
+                breaker.record_failure()
+                raise
+            breaker.record_success()
+            return results
+
+        for name in subtitle_sources:
+            source = get_source(name)
+            if source:
+                tasks.append((name, asyncio.create_task(search_one(name, source))))
 
         if tasks:
             results = await asyncio.gather(*[t[1] for t in tasks], return_exceptions=True)
@@ -589,8 +543,17 @@ class SubtitleManager:
         logger.info(f"Matched {len(reranked_results)} Chinese subtitles after reranking")
         return reranked_results
     
+    def _retry_due(self, file_hash: str) -> bool:
+        """A temporary outage must not blacklist videos permanently."""
+        try:
+            last = datetime.fromisoformat(self.file_timestamps[file_hash])
+            return time.time() - last.timestamp() >= 24 * 3600
+        except (KeyError, ValueError, TypeError):
+            return True  # Old history files did not timestamp failed downloads.
+
     def _record_failure(self, file_hash: str):
         """记录失败次数"""
+        self.file_timestamps[file_hash] = datetime.now().isoformat()
         self.failed_files[file_hash] = self.failed_files.get(file_hash, 0) + 1
         logger.debug(f"记录失败: {file_hash}, 当前失败次数: {self.failed_files[file_hash]}")
     
@@ -788,14 +751,7 @@ class SubtitleManager:
         """Build a stable dedupe key for subtitle results."""
         title_key = normalize_release_text(result.title or result.filename or "")
         if result.source.lower() == "subhd":
-            summary_key = normalize_release_text(getattr(result, "summary", "") or " ".join(getattr(result, "meta_tags", []) or []))
-            format_key = normalize_release_text(getattr(result, "file_format", ""))
-            return (
-                result.source.lower(),
-                title_key,
-                summary_key,
-                format_key,
-            )
+            return ("subhd", result.id)
         return (
             result.source.lower(),
             getattr(result, "download_url", "") or title_key,
@@ -807,13 +763,13 @@ class SubtitleManager:
         reranked: Dict[tuple, SubtitleResult] = {}
 
         for result in results:
-            title = result.title or result.filename or ""
-            final_score = score_release_title(
-                title,
-                video_info,
-                source_name=result.source,
-                source_score=result.score,
-            )
+            if result.source.lower() == "subhd":
+                # The card parser has already scored title and release together.
+                final_score = result.score
+            else:
+                final_score = score_release_title(
+                    result.match_text, video_info, source_name=result.source, source_score=result.score,
+                )
             final_score += self._subtitle_format_bonus(result)
             final_score = max(0.0, min(final_score, 1.0))
             result.score = final_score
@@ -839,7 +795,7 @@ class SubtitleManager:
             target_token = f"s{int(video_info['season']):02d}e{int(video_info['episode']):02d}"
             exact_results = [
                 item for item in sorted_results
-                if target_token in normalize_release_text((item.title or item.filename or '')).replace(' ', '')
+                if target_token in normalize_release_text(item.match_text).replace(' ', '')
             ]
             if exact_results:
                 fallback_results = [item for item in sorted_results if item not in exact_results][:5]
@@ -1504,8 +1460,9 @@ class SubtitleManager:
         """Translate local managed paths to Plex-visible paths."""
         normalized_path = path.replace("\\", "/")
         for source_prefix, target_prefix in self._parse_plex_path_mappings():
-            if normalized_path.startswith(source_prefix):
-                return normalized_path.replace(source_prefix, target_prefix, 1)
+            source_prefix = source_prefix.rstrip("/")
+            if normalized_path == source_prefix or normalized_path.startswith(source_prefix + "/"):
+                return target_prefix.rstrip("/") + normalized_path[len(source_prefix):]
         return normalized_path
 
     async def _load_plex_sections(self, session: aiohttp.ClientSession) -> List[Dict[str, Any]]:
@@ -1639,13 +1596,16 @@ class SubtitleManager:
         video_path: str,
         subtitle_id: str,
         source_name: str = None,
-        subtitle_result: dict = None
+        subtitle_result: dict = None,
+        verified_gate=None,
     ) -> dict:
         """Download a subtitle to the video's directory."""
         if not source_name:
             return {"success": False, "message": "未指定字幕源"}
 
         source = get_source(source_name)
+        if source and source_name.lower() == "subhd":
+            source.verified_gate = verified_gate
         if not source:
             return {"success": False, "message": "字幕源不存在"}
 
@@ -1700,11 +1660,14 @@ class SubtitleManager:
                 title=subtitle_result['title'],
                 language=subtitle_result['language'],
                 download_url=subtitle_result.get('downloadUrl'),
+                file_format=subtitle_result.get('subtitleFormat') or 'srt',
                 score=subtitle_result.get('score', 0),
                 filename=subtitle_result.get('filename')
             )
             logger.info(f"[download] Direct download: source={subtitle_result.get('source')}, id={subtitle_result.get('id')}, downloadUrl={subtitle_result.get('downloadUrl')}")
             download_state = await source.download(result, subtitle_path)
+            if getattr(source, "pending_gate", None):
+                return {"success": False, "wechat_gate": source.pending_gate}
             if download_state:
                 return await finalize_download()
             logger.warning(f"[download] Direct download failed (source returned False)")
@@ -1718,6 +1681,8 @@ class SubtitleManager:
                 continue
 
             download_state = await source.download(result, subtitle_path)
+            if getattr(source, "pending_gate", None):
+                return {"success": False, "wechat_gate": source.pending_gate}
             if download_state:
                 return await finalize_download()
             break
@@ -1980,6 +1945,7 @@ class SubtitleManager:
                 logger.info("媒体库扫描完成")
                 return {"success": True, "message": "扫描完成"}
         except Exception as e:
+            self._scan_progress.update(isScanning=False, phase="failed", message=str(e))
             logger.error(f"扫描媒体库失败: {e}")
             return {"success": False, "message": str(e)}
 
@@ -2077,7 +2043,7 @@ class SubtitleManager:
                     return season.get('episodes', [])
         return []
     
-    async def search_movie_subtitles(self, movie_id: int):
+    async def search_movie_subtitles(self, movie_id: int, source: str = None):
         """搜索电影字幕"""
         movie = self.get_movie(movie_id)
         if not movie:
@@ -2085,7 +2051,7 @@ class SubtitleManager:
 
         # 使用 NFO 解析器获取视频信息（包含 NFO 文件信息）
         video_info = NFOParser.get_video_info_with_nfo(movie['path'])
-        return await self._search_subtitles(video_info)
+        return await self._search_subtitles(video_info, source)
     
     async def upload_subtitle(self, show_id: int, season_number: int, episode_id: str, subtitle_file, media_type: str = 'tv'):
         """上传单个批量匹配后的字幕。"""
@@ -2098,23 +2064,25 @@ class SubtitleManager:
         if not episode:
             return {"success": False, "message": "剧集不存在"}
 
-        return await self.upload_single_subtitle(episode_id, subtitle_file)
+        return await self.upload_single_subtitle(episode_id, subtitle_file, media_type)
     
-    async def upload_single_subtitle(self, episode_id: str, subtitle_file):
-        """上传单个字幕到剧集目录，并走统一规范化链路。"""
-        episode = self._find_episode_by_id(self.get_tvshows(), episode_id)
-        if not episode:
-            episode = self._find_episode_by_id(self.get_anime(), episode_id)
-        if not episode:
-            return {"success": False, "message": "剧集不存在"}
+    async def upload_single_subtitle(self, episode_id: str, subtitle_file, media_type="episode"):
+        """Resolve the target from the library, never from an uploaded path."""
+        if media_type == "movie":
+            target = self.get_movie(int(episode_id)) if str(episode_id).isdecimal() else None
+        elif media_type == "anime":
+            target = self._find_episode_by_id(self.get_anime(), episode_id)
+        else:
+            target = self._find_episode_by_id(self.get_tvshows(), episode_id)
+            if not target and media_type == "episode":
+                target = self._find_episode_by_id(self.get_anime(), episode_id)
+        if not target:
+            return {"success": False, "message": "视频不存在"}
 
-        video_path = episode['path']
-        original_name = getattr(subtitle_file, 'filename', None) or 'uploaded-subtitle.srt'
-        # 只允许安全字幕格式后缀，防止 path traversal 通过后缀注入
-        suffix = os.path.splitext(original_name)[1].lower() or '.srt'
-        allowed_suffixes = {'.srt', '.ass', '.ssa', '.vtt', '.smi', '.sub', '.idx', '.sup'}
-        if suffix not in allowed_suffixes:
-            suffix = '.srt'
+        video_path = target["path"]
+        suffix = Path(subtitle_file.filename or "").suffix.lower()
+        if suffix not in {".srt", ".ass", ".ssa", ".vtt", ".smi", ".sub", ".idx", ".sup"}:
+            return {"success": False, "message": "请先解压并选择支持的字幕文件"}
 
         subtitle_base = get_subtitle_save_path(
             video_path, lang_code="zh-cn", plex_format=settings.PLEX_NAMING_FORMAT,
@@ -2153,22 +2121,25 @@ class SubtitleManager:
         return result
     
     def get_settings(self):
-        """获取设置"""
+        """密钥只返回是否已配置。"""
+        credentials = {
+            'openSubtitlesApiKey': settings.OPENSUBTITLES_API_KEY,
+            'tmdbApiKey': settings.TMDB_API_KEY,
+            'plexToken': settings.PLEX_TOKEN,
+            'nastoolWebhookToken': settings.NASTOOL_WEBHOOK_TOKEN,
+        }
         return {
+            'configuredSecrets': [key for key, value in credentials.items() if value],
             'movieDir': settings.MOVIE_DIR,
             'tvDir': settings.TV_DIR,
             'animeDir': settings.ANIME_DIR,
+            'watchNewMedia': settings.WATCH_NEW_MEDIA,
             'scanInterval': settings.SCAN_INTERVAL,
             'minFileSize': settings.MIN_FILE_SIZE_MB,
             'maxConcurrent': settings.MAX_CONCURRENT_DOWNLOADS,
-            'subtitleSources': settings.SUBTITLE_SOURCES.split(','),
-            'openSubtitlesApiKey': settings.OPENSUBTITLES_API_KEY or '',
-            'openSubtitlesUsername': settings.OPENSUBTITLES_USERNAME or '',
-            'openSubtitlesPassword': settings.OPENSUBTITLES_PASSWORD or '',
-            'tmdbApiKey': settings.TMDB_API_KEY or '',
+            'subtitleSources': list(dict.fromkeys(name.lower() for name in settings.get_subtitle_sources())),
             'plexNamingFormat': settings.PLEX_NAMING_FORMAT,
             'plexServerUrl': settings.PLEX_SERVER_URL or '',
-            'plexToken': settings.PLEX_TOKEN or '',
             'plexRefreshAfterDownload': settings.PLEX_REFRESH_AFTER_DOWNLOAD,
             'plexPathMappings': settings.PLEX_PATH_MAPPINGS or '',
             'autoDownloadDelayMinSeconds': settings.AUTO_DOWNLOAD_DELAY_MIN_SECONDS,
@@ -2177,7 +2148,6 @@ class SubtitleManager:
             'backupExisting': settings.BACKUP_EXISTING_SUBTITLE,
             'logLevel': settings.LOG_LEVEL,
             'nastoolEnabled': settings.NASTOOL_ENABLED,
-            'nastoolWebhookToken': settings.NASTOOL_WEBHOOK_TOKEN or '',
             'nastoolPathMappings': settings.NASTOOL_PATH_MAPPINGS or ''
         }
     
@@ -2189,21 +2159,27 @@ class SubtitleManager:
             auto_delay_min = max(0, int(settings_data.get('autoDownloadDelayMinSeconds', 6)))
             auto_delay_max = max(auto_delay_min, int(settings_data.get('autoDownloadDelayMaxSeconds', 14)))
 
+            def credential(key, current):
+                # null/缺省保留原值，空字符串显式清除。
+                value = settings_data.get(key)
+                return current if value is None else (value or None)
+
             persisted_settings = {
                 'MOVIE_DIR': settings_data.get('movieDir', '/movies'),
                 'TV_DIR': settings_data.get('tvDir', '/tvshows'),
                 'ANIME_DIR': settings_data.get('animeDir', '/anime'),
+                'WATCH_NEW_MEDIA': bool(settings_data.get('watchNewMedia', False)),
                 'SCAN_INTERVAL': int(settings_data.get('scanInterval', 30)),
                 'MIN_FILE_SIZE_MB': int(settings_data.get('minFileSize', 100)),
                 'MAX_CONCURRENT_DOWNLOADS': int(settings_data.get('maxConcurrent', 3)),
                 'SUBTITLE_SOURCES': ','.join(settings_data.get('subtitleSources', ['shooter', 'assrt', 'opensubtitles', 'subhd'])),
-                'OPENSUBTITLES_API_KEY': settings_data.get('openSubtitlesApiKey', '') or None,
-                'OPENSUBTITLES_USERNAME': settings_data.get('openSubtitlesUsername', '') or None,
-                'OPENSUBTITLES_PASSWORD': settings_data.get('openSubtitlesPassword', '') or None,
-                'TMDB_API_KEY': settings_data.get('tmdbApiKey', '') or None,
+                'OPENSUBTITLES_API_KEY': credential('openSubtitlesApiKey', settings.OPENSUBTITLES_API_KEY),
+                'OPENSUBTITLES_USERNAME': credential('openSubtitlesUsername', settings.OPENSUBTITLES_USERNAME),
+                'OPENSUBTITLES_PASSWORD': credential('openSubtitlesPassword', settings.OPENSUBTITLES_PASSWORD),
+                'TMDB_API_KEY': credential('tmdbApiKey', settings.TMDB_API_KEY),
                 'PLEX_NAMING_FORMAT': bool(settings_data.get('plexNamingFormat', True)),
                 'PLEX_SERVER_URL': settings_data.get('plexServerUrl', '') or None,
-                'PLEX_TOKEN': settings_data.get('plexToken', '') or None,
+                'PLEX_TOKEN': credential('plexToken', settings.PLEX_TOKEN),
                 'PLEX_REFRESH_AFTER_DOWNLOAD': bool(settings_data.get('plexRefreshAfterDownload', True)),
                 'PLEX_PATH_MAPPINGS': settings_data.get('plexPathMappings', '') or None,
                 'AUTO_DOWNLOAD_DELAY_MIN_SECONDS': auto_delay_min,
@@ -2212,15 +2188,17 @@ class SubtitleManager:
                 'BACKUP_EXISTING_SUBTITLE': bool(settings_data.get('backupExisting', False)),
                 'LOG_LEVEL': settings_data.get('logLevel', 'INFO'),
                 'NASTOOL_ENABLED': bool(settings_data.get('nastoolEnabled', False)),
-                'NASTOOL_WEBHOOK_TOKEN': settings_data.get('nastoolWebhookToken', '') or None,
+                'NASTOOL_WEBHOOK_TOKEN': credential('nastoolWebhookToken', settings.NASTOOL_WEBHOOK_TOKEN),
                 'NASTOOL_PATH_MAPPINGS': settings_data.get('nastoolPathMappings', '') or None,
-                'API_KEY': settings_data.get('apiKey', '') or None,
+                'API_KEY': settings_data.get('apiKey') if settings_data.get('apiKey') is not None else settings.API_KEY,
             }
 
             if not save_persisted_settings(persisted_settings):
                 return {"success": False, "message": "保存设置文件失败"}
 
             new_runtime_settings = reload_settings()
+            config._refresh()
+            self._invalidate_library_cache()
             tmdb_module.init_tmdb_api(new_runtime_settings.TMDB_API_KEY)
             logger.info("设置已更新并保存到 /app/data/settings.json")
             return {"success": True, "message": "设置已保存", "settings": self.get_settings()}
@@ -2269,7 +2247,7 @@ class SubtitleManager:
         self._set_cached_library("anime", shows)
         return shows
 
-    async def download_movie_subtitle(self, movie_id: int, subtitle_id: str, source_name: str = None, subtitle_result: dict = None):
+    async def download_movie_subtitle(self, movie_id: int, subtitle_id: str, source_name: str = None, subtitle_result: dict = None, verified_gate=None):
         """Download a movie subtitle."""
         movie = self.get_movie(movie_id)
         if not movie:
@@ -2279,10 +2257,11 @@ class SubtitleManager:
             movie['path'],
             subtitle_id,
             source_name,
-            subtitle_result
+            subtitle_result,
+            verified_gate,
         )
 
-    async def search_episode_subtitles(self, episode_id: str):
+    async def search_episode_subtitles(self, episode_id: str, source: str = None):
         """Search subtitles for a TV episode."""
         episode = self._find_episode_by_id(self.get_tvshows(), episode_id)
         if not episode:
@@ -2291,9 +2270,9 @@ class SubtitleManager:
             return []
 
         video_info = NFOParser.get_video_info_with_nfo(episode['path'])
-        return await self._search_subtitles(video_info)
+        return await self._search_subtitles(video_info, source)
 
-    async def download_episode_subtitle(self, episode_id: str, subtitle_id: str, source_name: str = None, subtitle_result: dict = None):
+    async def download_episode_subtitle(self, episode_id: str, subtitle_id: str, source_name: str = None, subtitle_result: dict = None, verified_gate=None):
         """Download a subtitle for a TV episode."""
         logger.info(f"[download_episode] episode_id={episode_id}, subtitle_id={subtitle_id}, source={source_name}")
         episode = self._find_episode_by_id(self.get_tvshows(), episode_id)
@@ -2305,19 +2284,20 @@ class SubtitleManager:
             episode['path'],
             subtitle_id,
             source_name,
-            subtitle_result
+            subtitle_result,
+            verified_gate,
         )
 
-    async def search_anime_subtitles(self, episode_id: str):
+    async def search_anime_subtitles(self, episode_id: str, source: str = None):
         """Search subtitles for an anime episode."""
         episode = self._find_episode_by_id(self.get_anime(), episode_id)
         if not episode:
             return []
 
         video_info = NFOParser.get_video_info_with_nfo(episode['path'])
-        return await self._search_subtitles(video_info)
+        return await self._search_subtitles(video_info, source)
 
-    async def download_anime_subtitle(self, episode_id: str, subtitle_id: str, source_name: str = None, subtitle_result: dict = None):
+    async def download_anime_subtitle(self, episode_id: str, subtitle_id: str, source_name: str = None, subtitle_result: dict = None, verified_gate=None):
         """Download a subtitle for an anime episode."""
         anime_data = self.get_anime()
         logger.info(f"[download_anime] episode_id={episode_id}, subtitle_id={subtitle_id}, source={source_name}")
@@ -2340,7 +2320,8 @@ class SubtitleManager:
             episode['path'],
             subtitle_id,
             source_name,
-            subtitle_result
+            subtitle_result,
+            verified_gate,
         )
 
     def get_movie_subtitles(self, movie_id: int):
@@ -2502,47 +2483,7 @@ class SubtitleManager:
                 logger.warning(f"未找到字幕: {video_info.get('name', video_path)}")
                 return False
             
-            # 选择最佳字幕（第一个结果）
-            best_result = results[0]
-            logger.info(f"找到最佳字幕: {best_result.title} (来源: {best_result.source}, 评分: {best_result.score})")
-            
-            # 确定字幕保存路径
-            subtitle_path = get_subtitle_save_path(
-                video_path,
-                lang_code="zh-cn",
-                plex_format=settings.PLEX_NAMING_FORMAT
-            )
-            before_paths = set(self._get_subtitle_candidates(video_path))
-            
-            # 获取字幕源
-            source = get_source(best_result.source)
-            if not source:
-                logger.error(f"字幕源未找到: {best_result.source}")
-                return False
-            
-            # 下载字幕
-            await self._throttle_auto_requests("下载字幕", video_info.get('name', video_path))
-            download_state = await source.download(best_result, subtitle_path)
-            
-            if download_state:
-                actual_path = self._resolve_downloaded_subtitle_path(
-                    download_result=download_state,
-                    video_path=video_path,
-                    requested_path=subtitle_path,
-                    before_paths=before_paths,
-                )
-                if not actual_path:
-                    logger.error("字幕下载成功但未找到保存文件")
-                    return False
-                normalized = self._normalize_downloaded_subtitle(video_path, actual_path)
-                plex_refresh = await self._refresh_plex_media(video_path)
-                self._mark_cached_video_has_subtitle(video_path, True)
-                logger.info(f"字幕下载成功: {normalized['path']} (plex={plex_refresh})")
-                return True
-            else:
-                logger.error(f"字幕下载失败: {best_result.title}")
-                return False
-                
+            return await self._download_ranked(video_path, video_info, results) is not None
         except Exception as e:
             logger.error(f"搜索并下载字幕失败: {e}")
             return False

@@ -14,12 +14,15 @@ import shutil
 import logging
 from pathlib import Path
 import asyncio
+from contextlib import asynccontextmanager
 import time
 from collections import defaultdict
 
 from backend.subtitle_manager import SubtitleManager
+from backend import subhd_wechat
 from backend.config import Config, reload_settings, settings
 import backend.tmdb_api as tmdb_module
+import backend.config as config_module
 from backend.nastool_webhook import NASToolWebhookHandler, NASToolWebhookData
 
 # 配置日志 - 脱敏敏感信息
@@ -80,7 +83,9 @@ rate_limiter = RateLimiter(requests_per_minute=60)
 async def rate_limit_middleware(request: Request, call_next):
     """限流中间件 - 忽略健康检查和文档路径"""
     path = request.url.path
-    if path in ["/health", "/docs", "/openapi.json", "/redoc"] or path.startswith("/api/poster"):
+    if path in ("/health", "/docs", "/openapi.json", "/redoc"):
+        return await call_next(request)
+    if request.method in ("GET", "HEAD") and path.startswith(("/api/poster/", "/api/art/")):
         return await call_next(request)
     
     client_ip = request.client.host if request.client else "unknown"
@@ -113,8 +118,36 @@ def get_cors_origins() -> List[str]:
     ]
 
 
+def apply_log_level(level):
+    import sys
+    from loguru import logger as app_logger
+
+    level = level.upper()
+    if level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+        level = "INFO"
+    logging.getLogger("backend").setLevel(level)
+    app_logger.configure(handlers=[dict(sink=sys.stderr, level=level, diagnose=False)])
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """应用启动时执行"""
+    # 重新加载配置（从备份恢复）
+    new_settings = reload_settings()
+    apply_log_level(new_settings.LOG_LEVEL)
+    # 使用新配置重新初始化 TMDB API
+    tmdb_module.init_tmdb_api(new_settings.TMDB_API_KEY)
+    logger.info("应用启动完成，配置已加载")
+    nastool_webhook_handler.start()
+    try:
+        yield
+    finally:
+        await nastool_webhook_handler.close()
+
+
 # 创建 FastAPI 应用
 app = FastAPI(
+    lifespan=lifespan,
     title="字幕管理器 API",
     description="字幕管理器 RESTful API",
     version="1.0.0",
@@ -122,6 +155,8 @@ app = FastAPI(
     redoc_url="/redoc",
     openapi_url="/openapi.json"
 )
+
+app.include_router(subhd_wechat.router)
 
 # 配置 CORS - 从环境变量读取白名单
 cors_origins = get_cors_origins()
@@ -148,17 +183,10 @@ subtitle_manager = SubtitleManager()
 nastool_webhook_handler = NASToolWebhookHandler(subtitle_manager)
 
 
-@app.on_event("startup")
-async def startup_event():
-    """应用启动时执行"""
-    # 重新加载配置（从备份恢复）
-    new_settings = reload_settings()
-    # 使用新配置重新初始化 TMDB API
-    tmdb_module.init_tmdb_api(new_settings.TMDB_API_KEY)
-    logger.info("应用启动完成，配置已加载")
-
-
 # ==================== 健康检查 ====================
+
+STARTED_AT = time.monotonic()
+
 
 class HealthStatus(BaseModel):
     status: str
@@ -175,8 +203,6 @@ async def health_check():
     用于 Docker 健康检查和负载均衡器探测
     """
     from datetime import datetime
-    import sys
-    import time
 
     # 基础状态
     components = {
@@ -187,9 +213,7 @@ async def health_check():
 
     # 检查字幕管理器
     try:
-        stats = subtitle_manager.get_stats()
-        if stats:
-            components["subtitle_manager"] = "healthy"
+        subtitle_manager.get_scan_status()
     except Exception as e:
         components["subtitle_manager"] = f"unhealthy: {e}"
 
@@ -210,7 +234,7 @@ async def health_check():
         status=overall_status,
         timestamp=datetime.now().isoformat(),
         version="1.0.0",
-        uptime_seconds=time.monotonic(),
+        uptime_seconds=time.monotonic() - STARTED_AT,
         components=components
     )
 
@@ -270,6 +294,9 @@ class SubtitleResult(BaseModel):
     releaseType: Optional[str] = None
     metaTags: List[str] = Field(default_factory=list)
     subtitleFormat: Optional[str] = None
+    uploader: Optional[str] = None
+    fileSize: Optional[str] = None
+    matchReasons: List[str] = Field(default_factory=list)
 
     @field_validator('downloadUrl', mode='before')
     @classmethod
@@ -284,10 +311,12 @@ class Settings(BaseModel):
     movieDir: str
     tvDir: str
     animeDir: str
+    watchNewMedia: bool = False
     scanInterval: int
     minFileSize: int
     maxConcurrent: int
     subtitleSources: List[str]
+    configuredSecrets: List[str] = Field(default_factory=list)
     openSubtitlesApiKey: Optional[str] = None
     openSubtitlesUsername: Optional[str] = None
     openSubtitlesPassword: Optional[str] = None
@@ -306,6 +335,32 @@ class Settings(BaseModel):
     nastoolWebhookToken: Optional[str] = None
     nastoolPathMappings: Optional[str] = None
     apiKey: Optional[str] = None
+
+    def validate_preferences(self):
+        from backend.subtitle_sources import AVAILABLE_SOURCES
+
+        self.logLevel = self.logLevel.upper()
+        if self.logLevel not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise ValueError("日志级别无效")
+        if self.minFileSize < 0 or not 1 <= self.maxConcurrent <= 10:
+            raise ValueError("请检查文件大小和并发数")
+        if self.scanInterval < int(self.watchNewMedia) or not 0 <= self.autoDownloadDelayMinSeconds <= self.autoDownloadDelayMaxSeconds:
+            raise ValueError("请检查巡检和下载间隔")
+        for raw in (self.movieDir, self.tvDir, self.animeDir):
+            if raw and (not Path(raw).is_absolute() or Path(raw).resolve() == Path("/")):
+                raise ValueError("媒体库须填写非根目录的绝对路径")
+        for nastool, mappings in ((True, self.nastoolPathMappings), (False, self.plexPathMappings)):
+            for line in (mappings or "").splitlines():
+                if not line.strip():
+                    continue
+                source, _, dest = line.partition("=")
+                if not source.strip().startswith("/") or not dest.strip():
+                    raise ValueError("路径映射请按 /来源目录=目标目录 填写")
+                if nastool and (not source.strip().rstrip("/") or not dest.strip().rstrip("/").startswith("/")):
+                    raise ValueError("NASTool 映射两侧须填写非根目录的绝对路径")
+        self.subtitleSources = list(dict.fromkeys(name.strip().lower() for name in self.subtitleSources
+                                                   if name.strip().lower() in AVAILABLE_SOURCES))
+        return self
 
     @property
     def watchDirs(self) -> str:
@@ -363,7 +418,10 @@ def serialize_subtitle_result(result: Any) -> SubtitleResult:
         summary=getattr(result, 'summary', None),
         releaseType=getattr(result, 'release_type', None),
         metaTags=list(getattr(result, 'meta_tags', []) or []),
-        subtitleFormat=getattr(result, 'file_format', None),
+        subtitleFormat=getattr(result, 'file_format', None) or None,
+        uploader=getattr(result, 'uploader', None),
+        fileSize=getattr(result, 'file_size', None),
+        matchReasons=getattr(result, 'match_reasons', []),
     )
 
 
@@ -434,11 +492,17 @@ async def get_movie(movie_id: int):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.get("/api/subtitle-sources")
+async def enabled_subtitle_sources():
+    """Only return enabled names, never provider credentials."""
+    return [name.lower() for name in settings.get_subtitle_sources()]
+
+
 @app.post("/api/movies/{movie_id}/search-subtitles")
-async def search_movie_subtitles(movie_id: int):
+async def search_movie_subtitles(movie_id: int, source: Optional[str] = None):
     """搜索电影字幕"""
     try:
-        results = await subtitle_manager.search_movie_subtitles(movie_id)
+        results = await subtitle_manager.search_movie_subtitles(movie_id, source)
         return [serialize_subtitle_result(result) for result in results]
     except Exception as e:
         logger.error(f"搜索字幕失败: {e}")
@@ -446,15 +510,18 @@ async def search_movie_subtitles(movie_id: int):
 
 
 @app.post("/api/movies/{movie_id}/download-subtitle")
-async def download_movie_subtitle(movie_id: int, request: DownloadSubtitleRequest):
+async def download_movie_subtitle(movie_id: int, request: DownloadSubtitleRequest, http_request: Request):
     """下载电影字幕"""
     try:
         logger.info(f"下载字幕请求: movie_id={movie_id}, subtitle_id={request.subtitle_id}, source_name={request.source_name}")
         logger.info(f"subtitle_result: {request.subtitle_result}")
         result = await subtitle_manager.download_movie_subtitle(
             movie_id, request.subtitle_id, request.source_name, 
-            subtitle_result=request.subtitle_result
+            subtitle_result=request.subtitle_result,
+            verified_gate=subhd_wechat.verified_gate(http_request),
         )
+        if result.get("wechat_gate"):
+            return subhd_wechat.challenge(result["wechat_gate"])
         if result.get("success"):
             return {"success": True, "message": "字幕下载成功", "data": result}
         else:
@@ -506,11 +573,11 @@ async def get_episodes(show_id: int, season_number: int):
 
 
 @app.post("/api/episodes/{episode_id}/search-subtitles")
-async def search_episode_subtitles(episode_id: str):
+async def search_episode_subtitles(episode_id: str, source: Optional[str] = None):
     """搜索剧集字幕"""
     try:
         logger.info(f"收到搜索请求: episode_id={episode_id}")
-        results = await subtitle_manager.search_episode_subtitles(episode_id)
+        results = await subtitle_manager.search_episode_subtitles(episode_id, source)
         logger.info(f"搜索完成，找到 {len(results)} 个字幕")
         
         # 转换为 Pydantic 模型列表
@@ -533,13 +600,16 @@ async def search_episode_subtitles(episode_id: str):
 
 
 @app.post("/api/episodes/{episode_id}/download-subtitle")
-async def download_episode_subtitle(episode_id: str, request: DownloadSubtitleRequest):
+async def download_episode_subtitle(episode_id: str, request: DownloadSubtitleRequest, http_request: Request):
     """下载剧集字幕"""
     try:
         result = await subtitle_manager.download_episode_subtitle(
             episode_id, request.subtitle_id, request.source_name,
-            subtitle_result=request.subtitle_result
+            subtitle_result=request.subtitle_result,
+            verified_gate=subhd_wechat.verified_gate(http_request),
         )
+        if result.get("wechat_gate"):
+            return subhd_wechat.challenge(result["wechat_gate"])
         if result.get("success"):
             return {"success": True, "message": "字幕下载成功", "data": result}
         else:
@@ -591,11 +661,11 @@ async def get_anime_episodes(show_id: int, season_number: int):
 
 
 @app.post("/api/anime/{episode_id}/search-subtitles")
-async def search_anime_subtitles(episode_id: str):
+async def search_anime_subtitles(episode_id: str, source: Optional[str] = None):
     """搜索动漫字幕"""
     try:
         logger.info(f"收到动漫搜索请求: episode_id={episode_id}")
-        results = await subtitle_manager.search_anime_subtitles(episode_id)
+        results = await subtitle_manager.search_anime_subtitles(episode_id, source)
         logger.info(f"动漫搜索完成，找到 {len(results)} 个字幕")
         
         response_data = []
@@ -615,13 +685,16 @@ async def search_anime_subtitles(episode_id: str):
 
 
 @app.post("/api/anime/{episode_id}/download-subtitle")
-async def download_anime_subtitle(episode_id: str, request: DownloadSubtitleRequest):
+async def download_anime_subtitle(episode_id: str, request: DownloadSubtitleRequest, http_request: Request):
     """下载动漫字幕"""
     try:
         result = await subtitle_manager.download_anime_subtitle(
             episode_id, request.subtitle_id, request.source_name,
-            subtitle_result=request.subtitle_result
+            subtitle_result=request.subtitle_result,
+            verified_gate=subhd_wechat.verified_gate(http_request),
         )
+        if result.get("wechat_gate"):
+            return subhd_wechat.challenge(result["wechat_gate"])
         if result.get("success"):
             return {"success": True, "message": "字幕下载成功", "data": result}
         else:
@@ -738,15 +811,16 @@ async def delete_subtitle(request: DeleteSubtitleRequest):
 @app.post("/api/upload-subtitle")
 async def upload_single_subtitle(
     episodeId: str = Form(...),
-    file: UploadFile = File(...)
+    file: UploadFile = File(...),
+    mediaType: str = Form("episode"),
 ):
-    """上传单个字幕文件"""
-    try:
-        result = await subtitle_manager.upload_single_subtitle(episodeId, file)
-        return {"success": True, "message": "字幕上传成功", "data": result}
-    except Exception as e:
-        logger.error(f"上传字幕失败: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    """保存用户从字幕站手动下载的单个字幕。"""
+    if mediaType not in {"episode", "movie", "tv", "anime"}:
+        raise HTTPException(400, "媒体类型无效")
+    result = await subtitle_manager.upload_single_subtitle(episodeId, file, mediaType)
+    if not result.get("success"):
+        raise HTTPException(400, result["message"])
+    return {"success": True, "message": "字幕上传成功", "data": result}
 
 
 # -------------------- 设置管理 --------------------
@@ -766,9 +840,23 @@ async def get_settings():
 async def update_settings(settings: Settings):
     """更新设置"""
     try:
-        result = subtitle_manager.update_settings(settings.dict())
+        try:
+            settings.validate_preferences()
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if settings.autoDownload and not settings.subtitleSources:
+            raise HTTPException(status_code=400, detail="请选择可用字幕源")
+        if settings.autoDownload and settings.subtitleSources == ["opensubtitles"]:
+            key = settings.openSubtitlesApiKey
+            if key is None:
+                key = config_module.settings.OPENSUBTITLES_API_KEY
+            if not key:
+                raise HTTPException(status_code=400, detail="请填写 OpenSubtitles API Key 或启用其他字幕源")
+        result = subtitle_manager.update_settings(settings.model_dump())
         if not result.get("success"):
             raise HTTPException(status_code=400, detail=result.get("message", "设置保存失败"))
+        apply_log_level(settings.logLevel)
+        nastool_webhook_handler.changed.set()
         return {"success": True, "message": result.get("message", "设置已保存"), "data": result}
     except HTTPException:
         raise
@@ -829,14 +917,6 @@ async def cancel_task(task_id: str):
     except Exception as e:
         logger.error(f"取消任务失败: {e}")
         raise HTTPException(status_code=500, detail=str(e))
-
-
-# -------------------- 健康检查 --------------------
-
-@app.get("/health")
-async def health_check():
-    """健康检查"""
-    return {"status": "healthy", "service": "subtitle-manager"}
 
 
 # -------------------- 海报图片服务 --------------------
@@ -991,7 +1071,7 @@ async def get_anime_season_poster(show_id: int, season_number: int):
 
 
 class TMDBTestRequest(BaseModel):
-    api_key: str
+    api_key: Optional[str] = None
 
 class TMDBTestResponse(BaseModel):
     success: bool
@@ -1003,7 +1083,7 @@ async def test_tmdb_api(request: TMDBTestRequest):
     """测试 TMDB API 密钥是否有效"""
     try:
         # 临时初始化 TMDB API
-        temp_api = tmdb_module.init_tmdb_api(request.api_key)
+        temp_api = tmdb_module.TMDBAPI(settings.TMDB_API_KEY if request.api_key is None else request.api_key)
 
         # 测试搜索一个已知电影
         test_result = await temp_api.search_movie("The Matrix", 1999)
@@ -1033,51 +1113,19 @@ async def test_tmdb_api(request: TMDBTestRequest):
 # -------------------- NASTool Webhook 对接 --------------------
 
 @app.post("/api/webhook/nastool")
-async def nastool_webhook(data: NASToolWebhookData, token: Optional[str] = None):
-    """
-    接收 NASTool 的 Webhook 通知
-    
-    配置 NASTool:
-    1. 在 NASTool 的"设置" -> "Webhook"中添加 Webhook
-    2. URL: http://your-server:18080/api/webhook/nastool?token=your_token（如果设置了安全令牌）
-    3. 触发事件: 下载完成、媒体刮削完成
-    
-    请求体示例:
-    {
-        "event": "download.completed",
-        "title": "电影名称",
-        "year": 2023,
-        "type": "movie",
-        "file_path": "/movies/电影名称 (2023)/电影名称 (2023) - 1080p.mkv",
-        "file_name": "电影名称 (2023) - 1080p.mkv",
-        "tmdb_id": "12345",
-        "imdb_id": "tt1234567",
-        "quality": "1080p"
-    }
-    """
-    try:
-        result = await nastool_webhook_handler.handle_webhook(data, token)
-        return result
-    except Exception as e:
-        logger.error(f"处理 NASTool Webhook 失败: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+async def nastool_webhook(data: NASToolWebhookData, token: Optional[str] = None,
+                          x_webhook_token: Optional[str] = Header(None)):
+    result = await nastool_webhook_handler.handle_webhook(data, x_webhook_token or token)
+    if result["status"] == "error":
+        raise HTTPException(status_code=result.get("code", 400), detail=result["message"])
+    return result
 
 
 @app.get("/api/webhook/nastool/test")
-async def nastool_webhook_test():
-    """测试 NASTool Webhook 接口是否正常工作"""
-    return {
-        "status": "ok",
-        "message": "NASTool Webhook 接口正常运行",
-        "supported_events": [
-            "download.completed",
-            "media.scraped",
-            "subtitle.missing",
-            "transfer.completed"
-        ],
-        "endpoint": "/api/webhook/nastool",
-        "method": "POST"
-    }
+async def nastool_webhook_test(path: Optional[str] = None):
+    """只读检查当前配置和路径，不提交任务。"""
+    return await asyncio.to_thread(nastool_webhook_handler.diagnose, path)
+
 
 
 # -------------------- 前端路由捕获（必须在最后）--------------------

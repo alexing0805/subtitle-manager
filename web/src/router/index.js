@@ -1,40 +1,43 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import Dashboard from '../views/Dashboard.vue'
-import Movies from '../views/Movies.vue'
-import TVShows from '../views/TVShows.vue'
-import BatchUpload from '../views/BatchUpload.vue'
-import Settings from '../views/Settings.vue'
 
 const routes = [
   {
     path: '/',
     name: 'Dashboard',
-    component: Dashboard
+    label: '概览',
+    component: () => import('../views/Dashboard.vue')
   },
   {
     path: '/movies',
     name: 'Movies',
-    component: Movies
+    label: '电影',
+    component: () => import('../views/Movies.vue')
   },
   {
     path: '/tvshows',
     name: 'TVShows',
-    component: TVShows
+    label: '电视剧',
+    props: { anime: false },
+    component: () => import('../views/Series.vue')
   },
   {
     path: '/anime',
     name: 'Anime',
-    component: () => import('../views/Anime.vue')
+    label: '动漫',
+    props: { anime: true },
+    component: () => import('../views/Series.vue')
   },
   {
     path: '/batch-upload',
     name: 'BatchUpload',
-    component: BatchUpload
+    label: '批量上传',
+    component: () => import('../views/BatchUpload.vue')
   },
   {
     path: '/settings',
     name: 'Settings',
-    component: Settings
+    label: '设置',
+    component: () => import('../views/Settings.vue')
   }
 ]
 

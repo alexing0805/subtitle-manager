@@ -162,6 +162,20 @@ class SubtitleResult:
     download_count: Optional[int] = None
     votes: Optional[int] = None
     rating: Optional[float] = None
+    uploader: Optional[str] = None
+    file_size: Optional[str] = None
+    match_reasons: List[str] = field(default_factory=list)
+
+    @property
+    def match_text(self) -> str:
+        if self.source.lower() == "subhd" and self.filename and self.filename != self.title:
+            return f"{self.title} {self.filename}"
+        return self.title or self.filename or ""
+
+
+def _strip_media_extension(text: str) -> str:
+    # Dotted releases may end in an episode marker or a release group.
+    return re.sub(r"(?i)\.(mkv|mp4|avi|mov|m4v|ts|m2ts|webm|wmv|srt|ass|ssa|vtt|sub|zip|rar|7z)$", "", text)
 
 
 def normalize_release_text(text: str) -> str:
@@ -170,7 +184,7 @@ def normalize_release_text(text: str) -> str:
         return ""
 
     normalized = unicodedata.normalize("NFKC", text).lower()
-    normalized = os.path.splitext(normalized)[0]
+    normalized = _strip_media_extension(normalized)
     normalized = re.sub(r"tmdb-\w+", " ", normalized)
     normalized = re.sub(r"imdb-[\w-]+", " ", normalized)
     normalized = normalized.replace("_", " ").replace(".", " ")
@@ -196,7 +210,7 @@ def _cleanup_alias(text: str) -> str:
         return ""
 
     value = unicodedata.normalize("NFKC", text)
-    value = os.path.splitext(value)[0]
+    value = _strip_media_extension(value)
     value = re.sub(r"tmdb-\w+", " ", value, flags=re.IGNORECASE)
     value = re.sub(r"imdb-[\w-]+", " ", value, flags=re.IGNORECASE)
     value = re.sub(r"^[\[\(\{][^\]\)\}]+[\]\)\}]\s*", "", value)
@@ -474,6 +488,8 @@ class BaseSubtitleSource(ABC):
 
     def __init__(self, name: str):
         self.name = name
+        self.unavailable = False
+        self.last_error = None
 
     @abstractmethod
     async def search(self, video_info: dict) -> List[SubtitleResult]:
@@ -506,6 +522,12 @@ class BaseSubtitleSource(ABC):
         preferred_format: str | None = None,
     ) -> str:
         """Infer subtitle format from the download URL, declared format, or file signature."""
+        if content[:6] == b"7z\xbc\xaf'\x1c":
+            return ".7z"
+        if content[:2] == b"PK":
+            return ".zip"
+        if content[:4] == b"Rar!":
+            return ".rar"
         if file_url:
             url_path = file_url.split("?", 1)[0].lower()
             _, ext = os.path.splitext(url_path)
@@ -519,12 +541,6 @@ class BaseSubtitleSource(ABC):
             if normalized in DOWNLOADABLE_SUBTITLE_EXTENSIONS:
                 return normalized
 
-        if content[:6] == b"7z\xbc\xaf'\x1c":
-            return ".7z"
-        if content[:2] == b"PK":
-            return ".zip"
-        if content[:4] == b"Rar!":
-            return ".rar"
         if content[:2] == b"PG":
             return ".sup"
         if content[:512].lstrip().lower().startswith(b"<sami") or b"<sync" in content[:4096].lower():
@@ -648,6 +664,8 @@ class BaseSubtitleSource(ABC):
     ) -> str | None:
         """Save downloaded bytes using the most accurate subtitle extension."""
         try:
+            if not content.strip() or content.lstrip().startswith((b'{"', b'<?xml')):
+                return None
             if self._looks_like_html(content):
                 logger.warning(
                     f"{self.name}: 下载返回的是 HTML 页面而不是字幕文件，拒绝保存"
@@ -666,6 +684,7 @@ class BaseSubtitleSource(ABC):
                     logger.info(f"ZIP archive members: {archive_names}")
                     member_name = self._pick_archive_member(archive_names)
                     if not member_name:
+                        self.last_error = f"{self.name} 压缩包中没有支持的字幕文件，请选择其他版本"
                         return None
                     return await self._save_archive_member(archive, member_name, save_path)
 
@@ -679,6 +698,7 @@ class BaseSubtitleSource(ABC):
                     logger.info(f"7z archive members: {archive_names}")
                     member_name = self._pick_archive_member(archive_names)
                     if not member_name:
+                        self.last_error = f"{self.name} 压缩包中没有支持的字幕文件，请选择其他版本"
                         return None
                     with tempfile.TemporaryDirectory(prefix="subtitle-manager-7z-") as tmp_dir:
                         archive.extract(path=tmp_dir, targets=[member_name])

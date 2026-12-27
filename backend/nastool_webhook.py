@@ -5,7 +5,12 @@ NASTool Webhook 对接模块
 
 import logging
 from typing import Optional, Dict, Any
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
+from backend.config import settings
+from backend.utils import has_chinese_subtitle
+from backend.nfo_parser import NFOParser
+from backend.subtitle_manager import VIDEO_EXTENSIONS
+import re
 from pathlib import Path
 import asyncio
 import os
@@ -30,7 +35,7 @@ class NASToolWebhookData(BaseModel):
     transfer_path: Optional[str] = None
     source_path: Optional[str] = None
     original_path: Optional[str] = None
-    tmdb_id: Optional[str] = None
+    tmdb_id: Optional[str | int] = None
     imdb_id: Optional[str] = None
     season: Optional[int] = None
     episode: Optional[int] = None
@@ -41,9 +46,21 @@ class NASToolWebhookData(BaseModel):
     media_info: Optional[Dict[str, Any]] = None
 
 
+    @model_validator(mode="before")
+    @classmethod
+    def unwrap(cls, value):
+        if not isinstance(value, dict):
+            return value
+        nested = value.get("data")
+        fields = {**(nested if isinstance(nested, dict) else {}), **value}
+        fields["event"] = fields.get("event") or fields.get("event_type")
+        fields["target_path"] = fields.get("target_path") or fields.get("dest_path") or fields.get("destination")
+        return fields
+
+
 class NASToolWebhookHandler:
     """NASTool Webhook 处理器"""
-    
+
     def __init__(self, subtitle_manager):
         self.subtitle_manager = subtitle_manager
         self.supported_events = [
@@ -60,106 +77,225 @@ class NASToolWebhookHandler:
             "subtitle.missing": "subtitle.missing",
             "subtitle-missing": "subtitle.missing",
             "subtitle_missing": "subtitle.missing",
+            "transfer.finished": "transfer.completed",
+            "download.finished": "download.completed",
             "transfer.complete": "transfer.completed",
             "transfer.completed": "transfer.completed",
         }
         self._active_tasks: dict[str, asyncio.Task] = {}
-        self._recent_triggers: dict[str, float] = {}
-        self._dedupe_window_seconds = 120.0
-    
-    async def handle_webhook(self, data: NASToolWebhookData, token: Optional[str] = None) -> Dict[str, Any]:
-        """
-        处理 NASTool Webhook 请求
-        
-        Args:
-            data: Webhook 数据
-            token: 安全令牌（可选）
-            
-        Returns:
-            处理结果
-        """
-        from backend.config import settings
-        
-        # 检查 NASTool 对接是否启用
-        if not settings.NASTOOL_ENABLED:
-            logger.warning("NASTool 对接未启用")
-            return {"status": "disabled", "message": "NASTool 对接未启用"}
-        
-        # 验证安全令牌（如果配置了）
-        if settings.NASTOOL_WEBHOOK_TOKEN and token != settings.NASTOOL_WEBHOOK_TOKEN:
-            logger.warning("Webhook 安全令牌验证失败")
-            return {"status": "error", "message": "安全令牌验证失败"}
-        
-        normalized_event = self._normalize_event(data.event)
-        resolved_file_path = self._extract_file_path(data)
+        self.changed = asyncio.Event()
+        self.poller = None
+        self.snapshots = {}
+        self.identities = {}
+        self.last = None
+        self.delay = 3
+        self.attempts = 21
+        self.slots = asyncio.Semaphore(2)
 
-        logger.info(f"收到 NASTool Webhook: event={normalized_event}, file={resolved_file_path}")
-        
-        # 检查事件类型
-        if normalized_event not in self.supported_events:
-            logger.warning(f"不支持的事件类型: {data.event}")
-            return {"status": "ignored", "message": f"不支持的事件类型: {data.event}"}
-        
-        # 检查文件路径
-        if not resolved_file_path:
-            logger.warning("Webhook 数据缺少文件路径")
-            return {"status": "error", "message": "缺少文件路径"}
-        
-        resolved_path = self._apply_path_mappings(resolved_file_path)
+    @staticmethod
+    def roots():
+        return {Path(d).resolve() for d in (settings.MOVIE_DIR, settings.TV_DIR, settings.ANIME_DIR)
+                if d and Path(d).is_absolute() and Path(d).resolve() != Path("/")}
 
-        # 验证文件是否存在
-        file_path = Path(resolved_path)
-        if not file_path.exists():
-            logger.warning(f"文件不存在: {file_path}")
-            return {"status": "error", "message": f"文件不存在: {file_path}"}
-        
+    def checked(self, path):
+        if not path.is_absolute():
+            raise ValueError("请使用绝对路径")
+        path = path.resolve()
+        if path in self.roots() or not any(root in path.parents for root in self.roots()):
+            raise ValueError("请指定媒体库内的文件或子目录，检查路径映射")
+        return path
+
+    @staticmethod
+    def video(path):
+        return path.suffix.lower() in VIDEO_EXTENSIONS and not re.search(
+            r"(?i)(?:^|[._ -])(?:sample|trailer)(?:$|[._ -])", path.stem)
+
+    def diagnose(self, path=None):
+        result = dict(enabled=settings.NASTOOL_ENABLED, autoDownload=settings.AUTO_DOWNLOAD,
+                      supported_events=self.supported_events, endpoint="/api/webhook/nastool",
+                      method="POST", pending=len(self._active_tasks), last=self.last)
         try:
-            # 构建视频信息
-            video_info = self._build_video_info(data, str(file_path))
+            if path:
+                target = self.checked(Path(self._apply_path_mappings(path)))
+                result["mapped"] = str(target)
+                if not target.exists() or not os.access(target, os.R_OK):
+                    raise ValueError("路径不可读或尚未入库")
+                if not target.is_dir() and not (target.is_file() and self.video(target)):
+                    raise ValueError("不是支持的视频文件")
+                if not os.access(target if target.is_dir() else target.parent, os.W_OK):
+                    raise ValueError("字幕目录不可写")
+            if not settings.NASTOOL_ENABLED or not settings.AUTO_DOWNLOAD:
+                raise ValueError("需要同时开启 NASTool 和自动下载")
+            if not settings.get_subtitle_sources():
+                raise ValueError("未选择字幕源")
+            return dict(result, status="ok", message="路径可读，目录可写" if path else "已启用回调")
+        except (ValueError, OSError, RuntimeError) as exc:
+            return dict(result, status="warning", message=str(exc))
 
-            task_key = self._task_key(video_info)
-            now = time.monotonic()
-            last_triggered = self._recent_triggers.get(task_key)
-            if last_triggered is not None and now - last_triggered < self._dedupe_window_seconds:
-                logger.info(f"NASTool 重复事件已抑制: {task_key}")
-                return {
-                    "status": "ignored",
-                    "message": "相同媒体在短时间内已触发过字幕任务",
-                    "video_info": video_info,
-                }
+    async def handle_webhook(self, data, token=None):
+        if not settings.NASTOOL_ENABLED:
+            return dict(status="disabled", message="NASTool 对接未启用")
+        if settings.NASTOOL_WEBHOOK_TOKEN and token != settings.NASTOOL_WEBHOOK_TOKEN:
+            return dict(status="error", code=403, message="安全令牌验证失败")
+        if not settings.AUTO_DOWNLOAD:
+            return dict(status="disabled", message="自动下载未开启")
+        if self._normalize_event(data.event) not in self.supported_events:
+            return dict(status="ignored", message="不支持的事件")
+        raw = self._extract_file_path(data)
+        if not raw:
+            return dict(status="error", message="缺少入库路径")
+        try:
+            path = await asyncio.to_thread(self.checked, Path(self._apply_path_mappings(raw)))
+            if (path.is_dir() and data.file_name and Path(data.file_name).name == data.file_name
+                    and not (data.target_path or data.transfer_path)):
+                path = self.checked(path / data.file_name)
+            if path.is_file() and not self.video(path):
+                return dict(status="ignored", message="不支持的视频文件")
+            if not self.enqueue(path, data):
+                return dict(status="ignored", message="任务正在处理中")
+            return dict(status="success", message="已排队，等待文件稳定", path=str(path))
+        except (ValueError, OSError, RuntimeError) as exc:
+            return dict(status="error", message=str(exc))
 
-            active_task = self._active_tasks.get(task_key)
-            if active_task and not active_task.done():
-                logger.info(f"NASTool 任务已存在，跳过重复事件: {task_key}")
-                return {
-                    "status": "ignored",
-                    "message": "相同媒体已有字幕任务在处理中",
-                    "video_info": video_info,
-                }
-            
-            # 异步触发字幕搜索和下载
-            self._recent_triggers[task_key] = now
-            task = asyncio.create_task(self._process_subtitle_download(video_info))
-            self._active_tasks[task_key] = task
-            task.add_done_callback(lambda _: self._clear_task_state(task_key))
-            
-            return {
-                "status": "success",
-                "message": "字幕下载任务已创建",
-                "video_info": video_info
-            }
-            
-        except Exception as e:
-            logger.error(f"处理 Webhook 失败: {e}")
-            return {"status": "error", "message": str(e)}
-    
+    def enqueue(self, path, data=None):
+        key = str(path)
+        if key in self._active_tasks:
+            return False
+        task = asyncio.create_task(self.process(path, data))
+        self._active_tasks[key] = task
+        task.add_done_callback(lambda _: self._active_tasks.pop(key, None))
+        return True
+
+    def report(self, path, message, status, data):
+        origin = "NASTool" if data else "新增巡检"
+        self.last = f"{time.strftime('%m-%d %H:%M')} · {origin} · {message} · {path.name}"
+        self.subtitle_manager._record_activity("download", self.last, status)
+
+    def probe(self, path):
+        if self.checked(path) != path:
+            raise ValueError("路径已改变")
+        if path.is_dir():
+            return tuple(sorted(p for p in path.iterdir()
+                                if self.video(p) and not p.is_symlink() and p.is_file())) or None
+        if path.is_file() and self.video(path):
+            stat = path.stat()
+            if stat.st_size > 0 and stat.st_size >= settings.MIN_FILE_SIZE_MB * 1024**2:
+                return stat.st_size, stat.st_mtime_ns
+        return None
+
+    async def process(self, path, data):
+        previous = None
+        try:
+            for attempt in range(self.attempts):
+                if attempt:
+                    await asyncio.sleep(self.delay)
+                if not settings.AUTO_DOWNLOAD or not (settings.NASTOOL_ENABLED if data else settings.WATCH_NEW_MEDIA):
+                    return
+                try:
+                    current = await asyncio.to_thread(self.probe, path)
+                except FileNotFoundError:
+                    current = None
+                if current and current == previous:
+                    if isinstance(current[0], Path):
+                        for child in current:
+                            self.enqueue(child, None if data is None else NASToolWebhookData(event=data.event))
+                        return
+                    async with self.slots:
+                        if not settings.AUTO_DOWNLOAD or not (settings.NASTOOL_ENABLED if data else settings.WATCH_NEW_MEDIA):
+                            return
+                        if await asyncio.to_thread(self.probe, path) != current:
+                            previous = None
+                            continue
+                        cache = self.subtitle_manager._cache_key_for_video_path(str(path))
+                        if cache:
+                            self.subtitle_manager._invalidate_library_cache(cache)
+                        if await asyncio.to_thread(has_chinese_subtitle, str(path)):
+                            self.report(path, "已有中文字幕", "completed", data)
+                            return
+                        info = await asyncio.to_thread(NFOParser.get_video_info_with_nfo, str(path))
+                        if data:
+                            extra = self._build_video_info(data, str(path))
+                            for key in ("year", "tmdb_id", "imdb_id", "season", "episode", "quality", "type"):
+                                if extra.get(key) is not None and not info.get(key):
+                                    info[key] = extra[key]
+                            if data.title or (data.media_info or {}).get("title"):
+                                info["title"] = info["name"] = extra["title"]
+                        info["path"] = str(path)
+                        ok = await self.subtitle_manager.search_and_download_subtitle(info)
+                        self.report(path, "字幕已就绪" if ok else "未匹配或下载失败",
+                                    "success" if ok else "failed", data)
+                        return
+                previous = current
+            # 大文件可能仍在复制，允许下轮巡检重新发现。
+            for files in self.snapshots.values():
+                files.discard(path)
+            self.report(path, "等待超时，请检查入库路径和最小文件大小", "failed", data)
+        except Exception:
+            logger.exception("自动下载失败 %s", path)
+            self.report(path, "处理异常，请查看日志", "failed", data)
+
+    def inventory(self, root):
+        def raise_error(error):
+            raise error
+        files = set()
+        for directory, _, names in os.walk(root, onerror=raise_error):
+            for name in names:
+                path = Path(directory, name)
+                if self.video(path) and not path.is_symlink() and self.subtitle_manager._is_scan_media_file(name, str(path)):
+                    files.add(path)
+        return files
+
+    async def poll_once(self):
+        roots = self.roots() if settings.AUTO_DOWNLOAD and settings.WATCH_NEW_MEDIA and settings.SCAN_INTERVAL > 0 else set()
+        for old in set(self.snapshots) - roots:
+            del self.snapshots[old]
+            self.identities.pop(old, None)
+        for root in roots:
+            try:
+                stat = await asyncio.to_thread(root.stat)
+                identity = (stat.st_dev, stat.st_ino, settings.MIN_FILE_SIZE_MB)
+                files = await asyncio.to_thread(self.inventory, root)
+            except OSError as exc:
+                logger.warning("巡检目录不可用 %s: %s", root, exc)
+                continue
+            # 首次只建立基线，避免为历史媒体批量下载。
+            if self.identities.get(root) != identity:
+                self.snapshots[root] = files
+                self.identities[root] = identity
+            for path in files - self.snapshots[root]:
+                self.enqueue(path)
+            self.snapshots[root] = files
+
+    async def watch(self):
+        while True:
+            self.changed.clear()
+            try:
+                await self.poll_once()
+            except Exception:
+                logger.exception("新增媒体巡检失败")
+            try:
+                await asyncio.wait_for(self.changed.wait(), max(1, settings.SCAN_INTERVAL) * 60)
+            except asyncio.TimeoutError:
+                pass
+
+    def start(self):
+        self.poller = asyncio.create_task(self.watch())
+
+    async def close(self):
+        tasks = list(self._active_tasks.values())
+        if self.poller:
+            tasks.append(self.poller)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     def _build_video_info(self, data: NASToolWebhookData, resolved_path: Optional[str] = None) -> Dict[str, Any]:
         """
         从 Webhook 数据构建视频信息
-        
+
         Args:
             data: Webhook 数据
-            
+
         Returns:
             视频信息字典
         """
@@ -195,7 +331,7 @@ class NASToolWebhookHandler:
             "episode": self._coerce_int(data.episode, media_info.get("episode"), media_info.get("episode_number")),
             "quality": self._first_non_empty(data.quality, media_info.get("quality"), media_info.get("video_quality")),
         }
-        
+
         # 从文件名解析季集信息（如果是剧集）
         if video_info["type"] == "tv" and (not data.season or not data.episode):
             season, episode = self._parse_episode_info(video_info["filename"])
@@ -203,7 +339,7 @@ class NASToolWebhookHandler:
                 video_info["season"] = season
             if episode:
                 video_info["episode"] = episode
-        
+
         return video_info
 
     def _normalize_event(self, event: Optional[str]) -> str:
@@ -233,26 +369,10 @@ class NASToolWebhookHandler:
 
     def _extract_file_path(self, data: NASToolWebhookData) -> Optional[str]:
         media_info = data.media_info or {}
-        candidates = [
-            data.file_path,
-            data.path,
-            data.filepath,
-            data.target_path,
-            data.transfer_path,
-            data.source_path,
-            data.original_path,
-            media_info.get("file_path"),
-            media_info.get("path"),
-            media_info.get("filepath"),
-            media_info.get("target_path"),
-            media_info.get("transfer_path"),
-            media_info.get("source_path"),
-            media_info.get("original_path"),
-            media_info.get("full_path"),
-            media_info.get("save_path"),
-            media_info.get("destination"),
-            media_info.get("dest"),
-        ]
+        candidates = []
+        for key in ("target_path", "transfer_path", "dest_path", "destination", "dest",
+                    "file_path", "filepath", "full_path", "path", "save_path", "source_path", "original_path"):
+            candidates.extend((getattr(data, key, None), media_info.get(key)))
         return self._first_non_empty(*candidates)
 
     def _resolve_media_type(self, data: NASToolWebhookData, file_path: str) -> str:
@@ -305,49 +425,38 @@ class NASToolWebhookHandler:
                 return mapped
         return file_path
 
-    def _task_key(self, video_info: Dict[str, Any]) -> str:
-        return str(video_info.get("path") or video_info.get("filename") or "").lower()
-
-    def _clear_task_state(self, task_key: str):
-        self._active_tasks.pop(task_key, None)
-        cutoff = time.monotonic() - self._dedupe_window_seconds
-        expired_keys = [key for key, timestamp in self._recent_triggers.items() if timestamp < cutoff]
-        for key in expired_keys:
-            self._recent_triggers.pop(key, None)
-    
     def _detect_type(self, file_path: str) -> str:
         """
         根据文件路径检测视频类型
-        
+
         Args:
             file_path: 文件路径
-            
+
         Returns:
             类型: movie, tv, anime
         """
         path_lower = file_path.lower()
-        
+
         # 检查路径中是否包含动漫相关关键词
         anime_keywords = ["anime", "动漫", "animation", "动画片"]
         for keyword in anime_keywords:
             if keyword in path_lower:
                 return "anime"
-        
+
         # 检查是否包含剧集相关关键词
         tv_keywords = ["tv", "tvshows", "电视剧", "series", "show"]
         for keyword in tv_keywords:
             if keyword in path_lower:
                 return "tv"
-        
+
         # 检查文件名是否包含季集信息
         if self._has_episode_info(path_lower):
             return "tv"
-        
+
         return "movie"
-    
+
     def _has_episode_info(self, filename: str) -> bool:
         """检查文件名是否包含季集信息"""
-        import re
         patterns = [
             r'[Ss]\d{1,2}[Ee]\d{1,2}',  # S01E01
             r'[Ss]\d{1,2}\s*[Ee]\d{1,2}',  # S01 E01
@@ -359,62 +468,31 @@ class NASToolWebhookHandler:
             if re.search(pattern, filename):
                 return True
         return False
-    
+
     def _parse_episode_info(self, filename: str) -> tuple:
         """
         从文件名解析季集信息
-        
+
         Args:
             filename: 文件名
-            
+
         Returns:
             (season, episode) 元组，解析失败返回 (None, None)
         """
-        import re
-        
+
         # 尝试匹配 S01E01 格式
         match = re.search(r'[Ss](\d{1,2})[Ee](\d{1,2})', filename)
         if match:
             return int(match.group(1)), int(match.group(2))
-        
+
         # 尝试匹配 1x01 格式
         match = re.search(r'(\d{1,2})[Xx](\d{1,2})', filename)
         if match:
             return int(match.group(1)), int(match.group(2))
-        
+
         # 尝试匹配第几季第几集格式
         match = re.search(r'第\s*(\d+)\s*季.*第\s*(\d+)\s*集', filename)
         if match:
             return int(match.group(1)), int(match.group(2))
-        
+
         return None, None
-    
-    async def _process_subtitle_download(self, video_info: Dict[str, Any]):
-        """
-        处理字幕下载
-        
-        Args:
-            video_info: 视频信息
-        """
-        try:
-            logger.info(f"开始为 {video_info['name']} 搜索字幕...")
-            
-            # 调用字幕管理器搜索和下载字幕
-            result = await self.subtitle_manager.search_and_download_subtitle(video_info)
-            
-            if result:
-                logger.info(f"字幕下载成功: {video_info['name']}")
-            else:
-                logger.warning(f"未找到合适的字幕: {video_info['name']}")
-                
-        except Exception as e:
-            logger.error(f"字幕下载失败: {e}")
-
-
-# NASTool 事件类型说明
-NASTOOL_EVENTS = {
-    "download.completed": "下载完成",
-    "media.scraped": "媒体刮削完成",
-    "media.deleted": "媒体删除",
-    "transfer.completed": "文件转移完成",
-}

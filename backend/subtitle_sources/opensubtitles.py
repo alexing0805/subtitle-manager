@@ -47,7 +47,9 @@ class OpenSubtitlesSource(BaseSubtitleSource):
                 }
 
                 if video_info.get("imdb_id"):
-                    params["imdb_id"] = video_info["imdb_id"]
+                    imdb_id = str(video_info["imdb_id"]).removeprefix("tt")
+                    if imdb_id.isdigit():
+                        params["imdb_id"] = imdb_id
 
                 if video_info.get("season") and video_info.get("episode"):
                     params["season_number"] = video_info["season"]
@@ -78,14 +80,16 @@ class OpenSubtitlesSource(BaseSubtitleSource):
                                 continue
 
                             file_info = files[0]
-                            title = attributes.get("release") or query
+                            if not file_info.get("file_id"):
+                                continue
+                            title = attributes.get("release") or file_info.get("file_name") or query
                             results.append(
                                 SubtitleResult(
-                                    id=subtitle.get("id") or file_info.get("file_id", ""),
+                                    id=str(subtitle.get("id") or file_info["file_id"]),
                                     source=self.name,
                                     title=title,
                                     language=attributes.get("language", "zh"),
-                                    download_url=file_info.get("file_id", ""),
+                                    download_url=str(file_info["file_id"]),
                                     score=self._calculate_score(attributes, video_info),
                                     file_format=attributes.get("format", "srt"),
                                     download_count=attributes.get("download_count"),
@@ -103,10 +107,10 @@ class OpenSubtitlesSource(BaseSubtitleSource):
         return results
 
     def _calculate_score(self, attributes: dict, video_info: dict) -> float:
-        release = attributes.get("release", "")
+        release = attributes.get("release") or ""
         base_score = 0.35
 
-        download_count = attributes.get("download_count", 0)
+        download_count = attributes.get("download_count") or 0
         if download_count > 5000:
             base_score += 0.08
         elif download_count > 1000:
@@ -122,10 +126,7 @@ class OpenSubtitlesSource(BaseSubtitleSource):
         lowered = (body or "").lower()
 
         if status == 406 or "quota" in lowered or "per 24 hours" in lowered:
-            return (
-                "OpenSubtitles 今日下载配额已用完（免费额度每天 100 次，"
-                "UTC 00:00 即北京时间 08:00 重置）"
-            )
+            return "OpenSubtitles 下载额度已用完，请稍后重试或选择其他字幕源"
         if status == 429:
             return "OpenSubtitles 限流，请稍后重试"
         if status in (401, 403) or "api key" in lowered:
@@ -137,8 +138,10 @@ class OpenSubtitlesSource(BaseSubtitleSource):
     async def download(self, subtitle_result: SubtitleResult, save_path: str) -> bool | str:
         """Download a subtitle file from OpenSubtitles."""
         self._load_config()
+        self.unavailable = False
         self.last_error = None
         if not self.api_key:
+            self.unavailable = True
             self.last_error = "未配置 OpenSubtitles API Key，请在设置页填写"
             return False
 
@@ -148,7 +151,7 @@ class OpenSubtitlesSource(BaseSubtitleSource):
                     "Api-Key": self.api_key,
                     "User-Agent": "SubtitleManager/1.0",
                 }
-                payload = {"file_id": subtitle_result.download_url}
+                payload = {"file_id": int(subtitle_result.download_url)}
 
                 async with session.post(
                     f"{self.api_url}/download",
@@ -158,6 +161,7 @@ class OpenSubtitlesSource(BaseSubtitleSource):
                 ) as response:
                     if response.status != 200:
                         text = await response.text()
+                        self.unavailable = response.status in (401, 403, 406, 429)
                         self.last_error = self._explain_download_failure(response.status, text)
                         logger.error(
                             f"OpenSubtitles download link failed: {response.status} | "

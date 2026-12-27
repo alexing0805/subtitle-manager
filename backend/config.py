@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     ANIME_DIR: str = "/anime"
     
     # 扫描间隔（分钟）
+    WATCH_NEW_MEDIA: bool = False
     SCAN_INTERVAL: int = 30
     
     # 支持的视频格式
@@ -179,7 +180,7 @@ settings = load_settings()
 def reload_settings():
     """重新加载设置（热重载，保留已有对象引用）。"""
     fresh = load_settings()
-    for field_name in fresh.model_fields.keys():
+    for field_name in type(fresh).model_fields.keys():
         setattr(settings, field_name, getattr(fresh, field_name))
     print("[Config] 配置已重新加载")
     return settings

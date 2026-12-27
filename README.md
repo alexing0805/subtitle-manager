@@ -128,6 +128,18 @@ docker run -d \
 
 ### NASTool Webhook
 
+在「设置 → 媒体库」填写容器内的媒体目录，开启「自动下载」和「NASTool 联动」，保存后用真实入库路径检查映射。例如发送端的 /media/tv 对应字幕容器的 /tvshows，填入 `/media/tv=/tvshows`。
+
+发送端或通知脚本需要能向下面的地址 POST JSON。推荐转移完成后按文件发送，请求头使用 `Content-Type: application/json` 和 `X-Webhook-Token`（配置令牌时）。路径检查不会向发送端发起请求。
+
+```json
+{"event":"transfer.completed","target_path":"/media/tv/示例/Season 01/示例.S01E01.mkv"}
+```
+
+优先使用目标路径，拒绝媒体库外路径和库根目录。子目录事件只处理直接包含的视频。每隔 3 秒检查文件大小和修改时间，最多等待约 60 秒。运行中的相同路径合并，已有中文字幕则跳过。超时或未匹配可重新发送，结果见最近活动。
+
+如果发送端无法推送或通知易遗漏，可以独立开启「定时检查新增视频」（`WATCH_NEW_MEDIA`，默认关闭，间隔由 `SCAN_INTERVAL` 指定）。需要开启自动下载。巡检按路径发现新增文件，首次、重启、根目录或大小阈值变化时重新建立基线，不回补旧文件。停机期间的新增文件需重新通知或手动扫描。
+
 支持事件：
 
 - `download.completed`
@@ -141,7 +153,7 @@ Webhook 地址：
 POST /api/webhook/nastool
 ```
 
-如果启用了令牌验证：
+旧版也支持查询参数，可能出现在访问日志中，优先使用请求头。
 
 ```text
 http://your-server:18080/api/webhook/nastool?token=your_token
@@ -193,6 +205,28 @@ cd web && npm run build
 # Docker 构建
 cd .. && docker build -t subtitle-manager:latest .
 ```
+
+## SubHD 微信验证
+
+1. 在电影、电视剧或动漫的搜索结果中选择 SubHD 字幕，点击「下载」。
+2. 若弹出微信验证，请在微信中搜索公众号「火星研究社」，确认是 SubHD 原站指定的公众号后，向它发送弹窗里的 6 位数字。数字 5 分钟内有效。
+3. 页面每 3 秒检查一次状态。确认通过后自动重试所选字幕一次。关闭弹窗会取消等待。
+4. 如还需人机验证，打开「SubHD 原站下载」，完成验证后下载并解压，在搜索框下方选择「上传本地字幕」保存到当前视频。
+
+验证仅用于当前浏览器发起的手动下载。服务端在内存中按浏览器会话保存上游 Cookie，最长保留 30 天，重启后失效。镜像域名变更时可能需要重新验证。可在「设置」中清除此浏览器的验证。自动扫描和 NASTool 遇到验证时继续尝试其他字幕源。
+
+### 接口
+
+手动下载接口在需要验证时返回 HTTP 202，响应包含 `wechatRequired: true` 和临时 `ticket`。以下三个 POST 接口都接收 JSON 请求体 `{"ticket":"<临时票据>"}`。请勿记录或分享验证数字及票据。
+
+| 方法及路径 | 用途 |
+| --- | --- |
+| `POST /api/subhd/wechat/start` | 获取数字和剩余秒数，重复调用返回同一组数字 |
+| `POST /api/subhd/wechat/status` | 查询 `verified`，确认通过时设置 HttpOnly 会话 Cookie。携带该 Cookie 重试原下载请求 |
+| `POST /api/subhd/wechat/cancel` | 取消等待 |
+| `DELETE /api/subhd/wechat/session` | 清除当前浏览器的本地验证会话 |
+
+票据失效时返回 HTTP 410，请重新发起下载。会话存储适用于默认的单进程部署。
 
 ## 许可证
 

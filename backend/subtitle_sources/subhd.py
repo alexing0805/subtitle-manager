@@ -1,42 +1,38 @@
 import asyncio
-import io
+import hashlib
 import os
 import re
 from typing import Dict, List
-from urllib.parse import quote, urljoin, urlsplit, urlunsplit
+from urllib.parse import quote, urljoin, urlsplit
 
-import aiofiles
 import aiohttp
 from bs4 import BeautifulSoup
 from loguru import logger
 
-from . import BaseSubtitleSource, SubtitleResult
+from . import (
+    BaseSubtitleSource, SubtitleResult, build_title_aliases, normalize_release_text,
+    _extract_explicit_seasons, _extract_explicit_episodes,
+)
 
 
 class SubHDSource(BaseSubtitleSource):
     """SubHD subtitle source."""
 
-    RELEASE_TYPE_PATTERNS = (
-        "官方字幕",
-        "转载精修",
-        "原创翻译",
-        "本站原创",
-        "听译",
-        "字幕翻译",
-        "官方译本",
-    )
-    FORMAT_TOKENS = ("SUP", "ASS", "SSA", "SRT", "VTT", "IDX", "SUB")
-    SCRIPT_TOKENS = ("简体", "繁体")
-    LANGUAGE_TOKENS = ("英语", "英文", "日语", "韩语")
+    FORMAT_TOKENS = {"SUP", "ASS", "SSA", "SRT", "VTT", "IDX", "SUB", "SMI"}
     SUPPORTED_SUBTITLE_EXTENSIONS = (".srt", ".ass", ".ssa", ".vtt", ".smi", ".sami", ".sub", ".idx", ".sup")
 
     def __init__(self):
         super().__init__("SubHD")
+        self.verified_gate = None
+        self.pending_gate = None
         self.domains = [
-            "https://subhd.tv",
-            "https://subhdtw.com",
-            "https://subhd.cc",
             "https://subhd.me",
+            "https://subhd.cc",
+            "https://subhd.top",
+            "https://subhd.one",
+            "https://subhdtw.com",
+            "https://subhd.tv",
+            "https://subhd.com",
         ]
         self.base_url = self.domains[0]
         self.headers = {
@@ -54,6 +50,7 @@ class SubHDSource(BaseSubtitleSource):
         logger.info(f"SubHD search terms: {search_terms}")
 
         for domain in self.domains:
+            valid_page = False
             try:
                 logger.info(f"Trying SubHD domain: {domain}")
                 domain_results: Dict[str, SubtitleResult] = {}
@@ -63,15 +60,17 @@ class SubHDSource(BaseSubtitleSource):
                         logger.info(f"SubHD searching: {search_term}")
                         search_url = f"{domain}/search/{quote(search_term)}"
 
-                        async with session.get(search_url, headers=self.headers, timeout=10) as response:
+                        async with session.get(search_url, headers=self.headers, timeout=4) as response:
                             if response.status != 200:
                                 logger.warning(f"SubHD search failed: {response.status}")
-                                continue
+                                if response.status in (403, 429):
+                                    return []
+                                break
 
                             html = await response.text()
                             if html.strip().startswith("{") or '"success":false' in html:
                                 logger.warning("SubHD returned an error payload")
-                                continue
+                                break
 
                             soup = BeautifulSoup(html, "html.parser")
                             subtitle_links = [
@@ -79,6 +78,7 @@ class SubHDSource(BaseSubtitleSource):
                                 for link in soup.find_all("a", href=True)
                                 if "/a/" in link.get("href", "")
                             ]
+                            valid_page |= bool(subtitle_links) or bool(soup.title and "subhd" in soup.title.get_text().lower())
                             logger.info(f"SubHD found {len(subtitle_links)} raw links")
 
                             deduped_links = {}
@@ -87,10 +87,10 @@ class SubHDSource(BaseSubtitleSource):
                                 text = link.get_text(strip=True)
                                 if not href or not text:
                                     continue
-                                if href not in deduped_links or len(text) > len(deduped_links[href].get_text(strip=True)):
+                                if href not in deduped_links:
                                     deduped_links[href] = link
 
-                            for link in list(deduped_links.values())[:12]:
+                            for link in deduped_links.values():
                                 try:
                                     result = self._parse_search_link(link, video_info, domain)
                                 except Exception as exc:
@@ -100,60 +100,141 @@ class SubHDSource(BaseSubtitleSource):
                                 if not result:
                                     continue
 
-                                dedupe_key = self._build_result_dedupe_key(result)
+                                dedupe_key = result.id
                                 existing = domain_results.get(dedupe_key)
-                                if existing is None or self._prefer_result(result, existing):
+                                if existing is None or result.score > existing.score:
                                     domain_results[dedupe_key] = result
 
                             if len(domain_results) >= 12:
                                 break
 
-                if domain_results:
-                    results = sorted(domain_results.values(), key=lambda item: item.score, reverse=True)
-                    logger.info(f"SubHD returning {len(results)} results from {domain}")
-                    return results
             except Exception as exc:
-                logger.warning(f"SubHD ({domain}) search error: {exc}")
-                import traceback
-
-                logger.debug(traceback.format_exc())
+                logger.warning(f"SubHD ({domain}) search error: {type(exc).__name__}")
+            if domain_results:
+                return sorted(domain_results.values(), key=lambda item: item.score, reverse=True)[:12]
+            if valid_page:
+                break  # All mirrors share the same catalogue.
 
         logger.info("SubHD returning 0 results")
         return []
 
     def _parse_search_link(self, link, video_info: dict, domain: str) -> SubtitleResult | None:
-        """Parse one search result link."""
-        title = link.get_text(strip=True)
+        """A card links the work title and release description to the same SID."""
         detail_url = self._normalize_detail_url(link.get("href", ""), domain)
-        detail_path = link.get("href", "")
-        if not title or not detail_path:
+        if not detail_url:
             return None
+        card = link.find_parent("div", class_="clearfix") or link.parent
+        heading = release = ""
+        for anchor in card.select('a[href*="/a/"]'):
+            if self._normalize_detail_url(anchor["href"], domain) != detail_url:
+                continue
+            text = " ".join(anchor.stripped_strings)
+            if anchor.find_parent(class_="view-text"):
+                release = text
+            elif text and not heading:
+                heading = text
+        title = heading or release or link.get_text(" ", strip=True)
+        if not title:
+            return None
+        filename = release if release and release != title else None
+        match_text = " ".join(filter(None, (title, filename)))
+        reasons = []
+        # Episode names after SxxExx can contain another show's name.
+        if video_info.get("season") and video_info.get("episode"):
+            prefix = re.split(r"(?i)s[0-9]{1,2}e[0-9]{1,3}", match_text, maxsplit=1)[0]
+            aliases = build_title_aliases(video_info)
+            # A local filename may include both translated and original titles.
+            keys = {
+                self._semantic_key(part)
+                for alias in aliases
+                for part in re.split(r"(?<=[一-鿿])\s+(?=[A-Za-z])|(?<=[A-Za-z])\s+(?=[一-鿿])", alias)
+                if len(self._semantic_key(part)) >= 2
+            }
+            series_key = self._semantic_key(prefix)
+            if keys and not any(key in series_key for key in keys):
+                return None
+            season, episode = int(video_info["season"]), int(video_info["episode"])
+            seasons = _extract_explicit_seasons(match_text)
+            episodes = _extract_explicit_episodes(match_text)
+            if (seasons and season not in seasons) or (episodes and episode not in episodes):
+                return None
+            if season in seasons and episode in episodes:
+                reasons.append(f"S{season:02d}E{episode:02d}")
+        elif video_info.get("year") and re.search(r"(?<!\d)" + re.escape(str(video_info["year"])) + r"(?!\d)", match_text):
+            reasons.append(str(video_info["year"]))
 
-        import hashlib
+        tags = []
+        release_type = None
+        for badge in card.select(".text-truncate > span"):
+            if badge.find("svg"):
+                continue
+            text = badge.get_text(" ", strip=True)
+            if not text or len(text) > 28:
+                continue
+            if "text-white" in badge.get("class", []):
+                release_type = text
+            elif text not in tags:
+                tags.append(text)
+        formats = [tag.lower() for tag in tags if tag.upper() in self.FORMAT_TOKENS]
+        if "简体" in tags and "繁体" not in tags:
+            language = "zh-cn"
+        elif "繁体" in tags and "简体" not in tags:
+            language = "zh-tw"
+        elif {"英语", "英文", "日语", "韩语"} & set(tags) and not {"双语", "简体", "繁体", "中文"} & set(tags):
+            return None
+        else:
+            language = "zh"
 
-        subtitle_id = hashlib.md5(f"SubHD_{detail_url}".encode()).hexdigest()[:12]
-        result_container = self._find_result_container(link)
-        release_type, meta_tags, file_format = self._extract_result_metadata(result_container, title)
-        summary_parts = []
-        if release_type:
-            summary_parts.append(release_type)
-        summary_parts.extend(meta_tags)
-        summary = " ".join(summary_parts).strip() or None
-        score = self._calculate_score(title, video_info)
+        def stat(icon):
+            node = card.select_one(icon)
+            value = node.find_next_sibling("span") if node else None
+            return value.get_text(strip=True) if value else None
+
+        downloads = (stat(".bi-download") or "").replace(",", "")
+        author = card.select_one('a[href^="/u/"]')
+        sid = detail_url.rsplit("/", 1)[-1]
+        # Separate work identity from version evidence so a matching episode
+        # does not saturate every score before resolution and group are checked.
+        identity = {**video_info, "resolution": None, "source": None, "group": None}
+        score = min(0.79, self.score_candidate(match_text, identity, base_score=0.35))
+        version = normalize_release_text(filename or title)
+        for key, pattern, weight in (
+            ("resolution", r"(?<![a-z0-9])(?:720p|1080p|2160p|4k|8k)(?![a-z0-9])", 0.06),
+            ("source", r"\b(?:web[ -]?dl|web[ -]?rip|blu[ -]?ray|brrip|hdrip|dvdrip|hdtv)\b", 0.05),
+        ):
+            expected = video_info.get(key)
+            if not expected:
+                continue
+            found = {self._version_key(token) for token in re.findall(pattern, version)}
+            if self._version_key(expected) in found:
+                score += weight
+                reasons.append(expected)
+            elif found:
+                score -= weight
+        group = video_info.get("group")
+        if group and re.search(r"(?<![a-z0-9])" + re.escape(group.lower()) + r"(?![a-z0-9])", version):
+            score += 0.07
+            reasons.append(group)
 
         return SubtitleResult(
-            id=subtitle_id,
-            source=self.name,
-            title=title,
-            language="zh",
-            download_url=detail_url,
-            score=score,
-            file_format=file_format or "srt",
-            filename=title,
-            summary=summary,
-            release_type=release_type,
-            meta_tags=meta_tags,
+            id=hashlib.md5(f"SubHD_{sid}".encode()).hexdigest()[:12],
+            source=self.name, title=title, filename=filename, language=language,
+            download_url=detail_url, score=score, match_reasons=reasons,
+            file_format=formats[0] if formats else "",
+            summary=" · ".join(filter(None, [release_type, *tags])) or None,
+            release_type=release_type, meta_tags=tags,
+            download_count=int(downloads) if downloads.isdecimal() else None,
+            uploader=author.get_text(strip=True) if author else None,
+            file_size=stat(".bi-file-earmark-fill"),
         )
+
+    @staticmethod
+    def _version_key(text: str) -> str:
+        return re.sub(r"[ -]", "", text.lower()).replace("4k", "2160p")
+
+    @staticmethod
+    def _semantic_key(text: str) -> str:
+        return "".join(ch for ch in normalize_release_text(text) if ch.isalnum())
 
     def _normalize_detail_url(self, href: str, domain: str) -> str:
         """Normalize detail page URLs so duplicates collapse reliably."""
@@ -163,101 +244,11 @@ class SubHDSource(BaseSubtitleSource):
         url = urljoin(domain + "/", href)
         parsed = urlsplit(url)
         normalized_path = parsed.path.rstrip("/")
-        return urlunsplit((parsed.scheme, parsed.netloc, normalized_path, "", ""))
-
-    def _find_result_container(self, link):
-        """Find the nearest search result card container."""
-        current = link
-        for _ in range(6):
-            current = getattr(current, "parent", None)
-            if current is None:
-                break
-            if current.name in {"div", "li", "article"}:
-                text = current.get_text(" ", strip=True)
-                if text and len(text) < 500 and current.find("img"):
-                    return current
-        return getattr(link, "parent", None) or link
-
-    def _extract_result_metadata(self, container, title: str) -> tuple[str | None, List[str], str | None]:
-        """Extract release type, descriptor tags, and subtitle format from a search card."""
-        if container is None:
-            return None, [], None
-
-        candidate_texts: List[str] = []
-        for element in container.find_all(["span", "small", "em", "strong", "b", "font", "a", "div"]):
-            if element is container:
-                continue
-            if element.name == "a" and "/a/" in (element.get("href") or ""):
-                continue
-
-            text = " ".join(element.stripped_strings)
-            text = " ".join(text.split())
-            if not text or text == title or len(text) > 40:
-                continue
-            candidate_texts.append(text)
-
-        combined_text = " ".join(candidate_texts)
-        normalized_text = re.sub(r"\s+", "", combined_text)
-        release_type = None
-        meta_tags: List[str] = []
-        file_format = None
-
-        for release_label in self.RELEASE_TYPE_PATTERNS:
-            if release_label in normalized_text:
-                release_type = release_label
-                break
-
-        if "双语" in normalized_text or "中英双语" in normalized_text:
-            meta_tags.append("双语")
-
-        script = next((token for token in self.SCRIPT_TOKENS if token in normalized_text), None)
-        language = next((token for token in self.LANGUAGE_TOKENS if token in normalized_text), None)
-        normalized_language = "英语" if language in {"英语", "英文"} else language
-
-        if script and normalized_language:
-            meta_tags.append(f"{script}{normalized_language}")
-        else:
-            if script:
-                meta_tags.append(script)
-            if normalized_language:
-                meta_tags.append(normalized_language)
-
-        for token in self.FORMAT_TOKENS:
-            if token in normalized_text.upper():
-                meta_tags.append(token)
-                file_format = token.lower()
-                break
-
-        if not release_type:
-            for text in candidate_texts:
-                for release_label in self.RELEASE_TYPE_PATTERNS:
-                    if release_label in text:
-                        release_type = release_label
-                        break
-                if release_type:
-                    break
-
-        return release_type, meta_tags, file_format
-
-    def _build_result_dedupe_key(self, result: SubtitleResult) -> str:
-        """Collapse SubHD duplicates by semantic content rather than raw URL."""
-        title_key = self._semantic_key(result.title)
-        meta_key = self._semantic_key(" ".join([result.release_type or "", *result.meta_tags, result.file_format or ""]))
-        return f"{title_key}|{meta_key}"
-
-    def _semantic_key(self, text: str) -> str:
-        return "".join(ch for ch in (text or "").lower() if ch.isalnum())
-
-    def _prefer_result(self, candidate: SubtitleResult, existing: SubtitleResult) -> bool:
-        """Choose the richer result when two cards collapse to the same semantic key."""
-        candidate_meta_score = len(candidate.meta_tags) + (1 if candidate.release_type else 0)
-        existing_meta_score = len(existing.meta_tags) + (1 if existing.release_type else 0)
-        if candidate_meta_score != existing_meta_score:
-            return candidate_meta_score > existing_meta_score
-        return candidate.score > existing.score
-
-    def _calculate_score(self, title: str, video_info: dict) -> float:
-        return self.score_candidate(title, video_info, base_score=0.35)
+        if f"{parsed.scheme}://{parsed.netloc}" not in self.domains:
+            return ""
+        if not re.fullmatch(r"/a/[a-zA-Z0-9_-]+", normalized_path):
+            return ""
+        return domain + normalized_path
 
     async def download(self, subtitle_result: SubtitleResult, save_path: str) -> bool | str:
         """Download subtitles through the SubHD JS download flow.
@@ -273,20 +264,38 @@ class SubHDSource(BaseSubtitleSource):
         Steps 2 and 3 hand out short-lived cookies (5 minutes, one of them scoped to the
         API path), so every request has to share a single client session.
         """
+        self.pending_gate = None
+        self.unavailable = False
+        self.last_error = None
         try:
-            detail_url = subtitle_result.download_url
-            domain = detail_url.split("/a/")[0]
-            logger.info(f"Starting SubHD download: {detail_url}")
-
+            original = subtitle_result.download_url or ""
+            domain = original.split("/a/")[0]
+            if domain not in self.domains or not self._normalize_detail_url(original, domain):
+                self.last_error = "SubHD 详情链接无效，请重新搜索"
+                return False
             headers = dict(self.headers)
-            headers["Referer"] = domain + "/"
-
-            async with aiohttp.ClientSession() as session:
-                async with session.get(detail_url, headers=headers, timeout=15) as response:
-                    if response.status != 200:
-                        logger.warning(f"SubHD detail page failed: {response.status}")
-                        return False
-                    detail_html = await response.text()
+            gate = self.verified_gate
+            jar = gate.jar if gate and gate.domain == domain else None
+            async with aiohttp.ClientSession(cookie_jar=jar) as session:
+                for host in [domain, *(d for d in self.domains if d != domain)]:
+                    detail_url = self._normalize_detail_url(original, host)
+                    headers["Referer"] = host + "/"
+                    try:
+                        async with session.get(detail_url, headers=headers, timeout=4) as response:
+                            if response.status >= 500:
+                                continue
+                            if response.status != 200:
+                                self.last_error = f"SubHD 详情页访问失败（HTTP {response.status}）"
+                                return False
+                            detail_html = await response.text()
+                            domain = host
+                            break
+                    except (aiohttp.ClientConnectionError, asyncio.TimeoutError):
+                        continue
+                else:
+                    self.last_error = "SubHD 备用域名均无法连接"
+                    self.unavailable = True
+                    return False
 
                 sid = self._extract_subtitle_id(detail_url, detail_html)
                 if not sid:
@@ -310,7 +319,7 @@ class SubHDSource(BaseSubtitleSource):
                 logger.warning(f"SubHD content too small: {len(content)} bytes")
                 return False
 
-            return await self._save_subtitle(content, save_path, file_url=file_url)
+            return await self._save_download_content(content, save_path, file_url=file_url)
         except Exception as exc:
             logger.error(f"SubHD download error: {exc}")
             import traceback
@@ -397,16 +406,28 @@ class SubHDSource(BaseSubtitleSource):
             async with session.post(
                 api_url, json=payload, headers=api_headers, timeout=15
             ) as response:
-                if response.status != 200:
-                    logger.warning(f"SubHD API failed: {response.status}")
-                    return None
                 try:
                     data = await response.json(content_type=None)
                 except Exception:
                     data = {}
                 data = data if isinstance(data, dict) else {}
 
-            logger.info(f"SubHD API response: {data}")
+            if data.get("wechatRequired"):
+                from backend.subhd_wechat import Gate
+                self.pending_gate = Gate(domain, temp_url, session.cookie_jar, self.headers["User-Agent"])
+                self.unavailable = True
+                self.last_error = "SubHD 要求微信公众号验证，请在原站手动下载或选择其他字幕源"
+                logger.warning(self.last_error)
+                return None
+            if data.get("turnstileRequired") or "人机验证" in str(data.get("msg", "")):
+                self.unavailable = True
+                self.last_error = "SubHD 还需要人机验证，请打开原站下载"
+                return None
+            if response.status != 200:
+                self.unavailable = response.status in (403, 429)
+                self.last_error = f"SubHD 下载接口拒绝请求（HTTP {response.status}）"
+                logger.warning(self.last_error)
+                return None
 
             if data.get("success") and data.get("url"):
                 file_url = str(data["url"])
@@ -438,36 +459,6 @@ class SubHDSource(BaseSubtitleSource):
         except Exception as exc:
             logger.error(f"Captcha solver error: {exc}")
             return None
-
-    def _resolve_save_path(self, save_path: str, extension: str) -> str:
-        """Replace the requested extension with the detected subtitle extension."""
-        base_path, _ = os.path.splitext(save_path)
-        normalized_extension = extension.lower()
-        if not normalized_extension.startswith("."):
-            normalized_extension = f".{normalized_extension}"
-        return base_path + normalized_extension
-
-    def _detect_subtitle_extension(self, content: bytes, file_url: str | None = None) -> str:
-        """Infer subtitle format from the download URL or file signature."""
-        if file_url:
-            url_path = file_url.split("?", 1)[0].lower()
-            _, ext = os.path.splitext(url_path)
-            if ext in [".srt", ".ass", ".ssa", ".vtt", ".smi", ".sami", ".sub", ".idx", ".sup", ".zip", ".rar", ".7z"]:
-                return ext
-
-        if content[:2] == b"PK":
-            return ".zip"
-        if content[:4] == b"Rar!":
-            return ".rar"
-        if content[:2] == b"PG":
-            return ".sup"
-        if content[:512].lstrip().lower().startswith(b"<sami") or b"<sync" in content[:4096].lower():
-            return ".smi"
-        if content.startswith(b"[Script Info]") or b"[V4+ Styles]" in content[:2048]:
-            return ".ass"
-        if b"-->" in content[:2048]:
-            return ".srt"
-        return ".srt"
 
     def _archive_member_score(self, archive_name: str) -> tuple[int, int, int, str]:
         """Prefer simplified Chinese subtitle members and more usable formats inside archives."""
@@ -537,47 +528,3 @@ class SubHDSource(BaseSubtitleSource):
         selected = scored[0][0]
         logger.info(f"SubHD archive subtitle selected: {selected}")
         return selected
-
-    async def _save_archive_member(self, archive, member_name: str, save_path: str) -> str:
-        """Extract one member from an archive to the target directory."""
-        extension = os.path.splitext(member_name)[1] or ".srt"
-        target_path = self._resolve_save_path(save_path, extension)
-        async with aiofiles.open(target_path, "wb") as file_obj:
-            await file_obj.write(archive.read(member_name))
-        logger.info(f"Subtitle saved: {target_path}")
-        return target_path
-
-    async def _save_subtitle(self, content: bytes, save_path: str, file_url: str | None = None) -> str | None:
-        """Save subtitles using their real format when available."""
-        try:
-            detected_extension = self._detect_subtitle_extension(content, file_url)
-
-            if detected_extension == ".zip":
-                import zipfile
-
-                try:
-                    with zipfile.ZipFile(io.BytesIO(content)) as archive:
-                        member_name = self._pick_archive_member(archive.namelist())
-                        if not member_name:
-                            logger.warning("ZIP archive does not contain a supported subtitle file")
-                            return None
-                        return await self._save_archive_member(archive, member_name, save_path)
-                except Exception as exc:
-                    logger.error(f"Failed to extract ZIP subtitle: {exc}")
-                    return None
-
-            if detected_extension == ".rar":
-                target_path = self._resolve_save_path(save_path, ".rar")
-                async with aiofiles.open(target_path, "wb") as file_obj:
-                    await file_obj.write(content)
-                logger.info(f"RAR archive saved: {target_path}")
-                return target_path
-
-            target_path = self._resolve_save_path(save_path, detected_extension)
-            async with aiofiles.open(target_path, "wb") as file_obj:
-                await file_obj.write(content)
-            logger.info(f"Subtitle saved: {target_path}")
-            return target_path
-        except Exception as exc:
-            logger.error(f"Failed to save subtitle file: {exc}")
-            return None

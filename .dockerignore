@@ -44,3 +44,8 @@ logs
 data
 *.json
 !requirements.txt
+
+web/dist
+**/__pycache__
+!web/package.json
+!web/package-lock.json
